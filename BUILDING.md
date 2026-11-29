@@ -34,6 +34,8 @@ dpkg-deb -I packages/*.deb
 ## Build acceptance checks
 
 - The package architecture must support the iPhone 11's `arm64e` CPU.
-- `dpkg-deb -I` must report `com.projectdiy.vcamstudio` and version `0.2.0`.
-- The package must be produced with `THEOS_PACKAGE_SCHEME=roothide`.
+- `dpkg-deb -I` must report `com.projectdiy.vcamstudio` and version `0.2.1`.
+- Rootless builds should report architecture `iphoneos-arm64`.
+- RootHide builds should report architecture `iphoneos-arm64e`.
+- Install only the package that matches the jailbreak scheme on the phone.
 - Test the package only after a backup and with a userspace reboot available.

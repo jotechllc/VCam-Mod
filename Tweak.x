@@ -9,34 +9,25 @@
 // iOS builds it is not registered when a camera daemon first loads third-party
 // tweaks. Load CMCapture explicitly, then install the Logos group only after
 // the class and selector are confirmed to exist.
-%group VCamCaptureHooks
+//
+// Still-image nodes cover photo capture paths that never call emitSampleBuffer:
+// on the live preview output. Install those hooks opportunistically when present.
 
-%hook BWNodeOutput
-
-- (void)emitSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName("mediaType"));
-    if (mediaType != 'vide') {
-        %orig(sampleBuffer);
-        return;
-    }
+static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSString *pathLabel) {
+    CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!imageBuffer) return;
 
     static dispatch_once_t sFirstVideoBuffer;
     dispatch_once(&sFirstVideoBuffer, ^{
-        CVPixelBufferRef firstBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-        NSString *dimensions = firstBuffer
-            ? [NSString stringWithFormat:@"%zux%zu", CVPixelBufferGetWidth(firstBuffer), CVPixelBufferGetHeight(firstBuffer)]
-            : @"unavailable";
+        NSString *dimensions = [NSString stringWithFormat:@"%zux%zu",
+                                CVPixelBufferGetWidth(imageBuffer),
+                                CVPixelBufferGetHeight(imageBuffer)];
         VCamSetRuntimeStatus(@"cameraFramesSeen", @YES);
         VCamSetRuntimeStatus(@"firstCameraFrameAt", [NSDate date]);
         VCamSetRuntimeStatus(@"cameraFrameSize", dimensions);
-        NSLog(@"[VCam] first video frame reached BWNodeOutput (%@)", dimensions);
+        VCamSetRuntimeStatus(@"cameraHookPath", pathLabel ?: @"unknown");
+        NSLog(@"[VCam] first video frame reached %@ (%@)", pathLabel ?: @"hook", dimensions);
     });
-
-    CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!imageBuffer) {
-        %orig(sampleBuffer);
-        return;
-    }
 
     @autoreleasepool {
         loadReplacementMedia();
@@ -50,8 +41,49 @@
             NSLog(@"[VCam] Failed to render replacement media: %@", exception);
         }
     }
+}
 
+%group VCamCaptureHooks
+
+%hook BWNodeOutput
+
+- (void)emitSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName("mediaType"));
+    if (mediaType != 'vide') {
+        %orig(sampleBuffer);
+        return;
+    }
+
+    VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWNodeOutput.emitSampleBuffer");
     %orig(sampleBuffer);
+}
+
+%end
+%end
+
+%group VCamStillScalerHooks
+
+%hook BWStillImageScalerNode
+
+- (void)renderSampleBuffer:(CMSampleBufferRef)sampleBuffer forInput:(id)input {
+    if (sampleBuffer) {
+        VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWStillImageScalerNode.renderSampleBuffer");
+    }
+    %orig(sampleBuffer, input);
+}
+
+%end
+%end
+
+%group VCamPhotoEncoderHooks
+
+%hook BWPhotoEncoderNode
+
+- (void)renderSampleBuffer:(CMSampleBufferRef)sampleBuffer forInput:(id)input {
+    if (sampleBuffer) {
+        VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWPhotoEncoderNode.renderSampleBuffer");
+    }
+    %orig(sampleBuffer, input);
 }
 
 %end
@@ -59,19 +91,68 @@
 
 static void *sCMCaptureHandle = NULL;
 static BOOL sVCamHookInstalled = NO;
+static BOOL sVCamStillScalerInstalled = NO;
+static BOOL sVCamPhotoEncoderInstalled = NO;
 static NSUInteger sVCamHookAttempts = 0;
+
+static BOOL VCamLoadCMCapture(void) {
+    if (sCMCaptureHandle) return YES;
+
+    static const char *const kCMCapturePaths[] = {
+        "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
+        "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture.framework",
+        "/System/Library/PrivateFrameworks/CMCapture.framework",
+        NULL
+    };
+
+    for (const char *const *path = kCMCapturePaths; *path; path++) {
+        sCMCaptureHandle = dlopen(*path, RTLD_NOW | RTLD_GLOBAL);
+        if (sCMCaptureHandle) {
+            VCamSetRuntimeStatus(@"cmCapturePath", [NSString stringWithUTF8String:*path]);
+            return YES;
+        }
+    }
+
+    const char *error = dlerror();
+    VCamSetRuntimeStatus(@"hookDetail", error ? [NSString stringWithUTF8String:error] : @"CMCapture dlopen failed");
+    return NO;
+}
+
+static Method VCamInstanceMethod(const char *className, const char *selectorName) {
+    Class cls = objc_getClass(className);
+    if (!cls) return NULL;
+    return class_getInstanceMethod(cls, sel_registerName(selectorName));
+}
+
+static void VCamTryInstallStillImageHooks(void) {
+    Method scaler = VCamInstanceMethod("BWStillImageScalerNode", "renderSampleBuffer:forInput:");
+    Method encoder = VCamInstanceMethod("BWPhotoEncoderNode", "renderSampleBuffer:forInput:");
+
+    if (scaler && !sVCamStillScalerInstalled) {
+        %init(VCamStillScalerHooks);
+        sVCamStillScalerInstalled = YES;
+        NSLog(@"[VCam] installed BWStillImageScalerNode hook");
+    }
+    if (encoder && !sVCamPhotoEncoderInstalled) {
+        %init(VCamPhotoEncoderHooks);
+        sVCamPhotoEncoderInstalled = YES;
+        NSLog(@"[VCam] installed BWPhotoEncoderNode hook");
+    }
+
+    if (sVCamStillScalerInstalled || sVCamPhotoEncoderInstalled) {
+        VCamSetRuntimeStatus(@"stillHookState", @"installed");
+    } else {
+        VCamSetRuntimeStatus(@"stillHookState", @"unavailable");
+    }
+    VCamSetRuntimeStatus(@"stillHookScaler", @(sVCamStillScalerInstalled));
+    VCamSetRuntimeStatus(@"stillHookEncoder", @(sVCamPhotoEncoderInstalled));
+}
 
 static void VCamTryInstallCaptureHook(void) {
     if (sVCamHookInstalled) return;
     sVCamHookAttempts++;
 
-    if (!sCMCaptureHandle) {
-        sCMCaptureHandle = dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_NOW | RTLD_GLOBAL);
-        if (!sCMCaptureHandle) {
-            // Keep the fallback for OS builds exposing the framework through a different dyld path.
-            sCMCaptureHandle = dlopen("/System/Library/PrivateFrameworks/CMCapture.framework", RTLD_NOW | RTLD_GLOBAL);
-        }
-    }
+    (void)VCamLoadCMCapture();
 
     Class outputClass = objc_getClass("BWNodeOutput");
     SEL outputSelector = sel_registerName("emitSampleBuffer:");
@@ -84,6 +165,7 @@ static void VCamTryInstallCaptureHook(void) {
         VCamSetRuntimeStatus(@"hookInstalledAt", [NSDate date]);
         VCamSetRuntimeStatus(@"hookAttempts", @(sVCamHookAttempts));
         NSLog(@"[VCam] installed BWNodeOutput emitSampleBuffer: hook from CMCapture");
+        VCamTryInstallStillImageHooks();
         return;
     }
 
@@ -98,13 +180,15 @@ static void VCamTryInstallCaptureHook(void) {
     }
 
     // Retry while the camera daemon is still bringing up its capture framework stack.
-    if (sVCamHookAttempts < 30) {
+    // iOS 17.x can delay CMCapture class registration after mediaserverd starts.
+    if (sVCamHookAttempts < 60) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             VCamTryInstallCaptureHook();
         });
     } else {
         VCamSetRuntimeStatus(@"hookState", @"failed");
+        VCamTryInstallStillImageHooks();
     }
 }
 

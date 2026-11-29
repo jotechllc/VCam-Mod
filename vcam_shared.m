@@ -15,7 +15,7 @@ NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
 NSString * const VCamMirroredKey = @"Mirrored";
 NSString * const VCamLoopVideoKey = @"LoopVideo";
-NSString * const VCamRuntimeVersion = @"0.2.0";
+NSString * const VCamRuntimeVersion = @"0.2.1";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -26,9 +26,9 @@ static NSString *VCamPreferencesFilePath(void) {
     return [VCamPreferencesDirectory() stringByAppendingPathComponent:@"settings.plist"];
 }
 
-// On iOS 17.6 the supported camera path for this tweak is mediaserverd.
-// Do not report cameracaptured as a required daemon on OS versions where it
-// is not part of the camera delivery path.
+// On iOS 17.x (including 17.5.1) the supported camera path for this tweak is
+// mediaserverd. Do not report cameracaptured as a required daemon on OS
+// versions where it is not part of the camera delivery path.
 static NSArray<NSString *> *VCamCameraDaemonNames(void) {
     return @[@"mediaserverd"];
 }

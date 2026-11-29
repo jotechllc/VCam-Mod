@@ -745,6 +745,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"Camera daemon version: %@", daemonVersion],
         heartbeatLine,
         [NSString stringWithFormat:@"BWNodeOutput hook: %@", hookState.uppercaseString],
+        [NSString stringWithFormat:@"Still-image hooks: %@",
+         [runtime[@"stillHookState"] isKindOfClass:NSString.class] ? [runtime[@"stillHookState"] uppercaseString] : @"WAITING"],
         frameLine,
         enabledLine,
         selectionLine,
@@ -752,7 +754,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"Video frame pump: %@ (%@)", videoPump.uppercaseString, videoFrameSize],
         mediaLine,
         outputLine,
-        @"Camera coverage: front and rear live preview streams"
+        @"Camera coverage: front/rear live preview + still capture when available"
     ]];
     if (hookDetail.length) [lines addObject:[@"Hook detail: " stringByAppendingString:hookDetail]];
     if (renderError.length) [lines addObject:[@"Render error: " stringByAppendingString:renderError]];
@@ -762,7 +764,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     }
 
     if (!mediaLoaded) {
-        [lines addObject:@"Action: enable Tweak Injection in Relaxin and run a Userspace Reboot."];
+        [lines addObject:@"Action: enable tweak injection for SpringBoard and mediaserverd in Dopamine/RootHide, then run a Userspace Reboot."];
     } else if (![hookState isEqualToString:@"installed"]) {
         [lines addObject:@"Action: the camera hook is not installed. Check Hook detail."];
     } else if (!framesSeen) {

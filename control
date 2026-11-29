@@ -1,10 +1,10 @@
 Package: com.projectdiy.vcamstudio
 Name: VCam Studio
-Version: 0.2.0
-Architecture: iphoneos-arm64e
+Version: 0.2.1
+Architecture: iphoneos-arm
 Description: Virtual camera replacement with floating media and framing controls.
-Maintainer: tinysweet
-Author: tinysweet
+Maintainer: Project DIY
+Author: Project DIY / tinysweet
 Section: Tweaks
 Depends: mobilesubstrate (>= 0.9.5000)
 Conflicts: com.tinysweet.vcamios, com.yourcompany.vcam

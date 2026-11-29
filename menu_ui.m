@@ -387,7 +387,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *copyDiagnostics = VCamMakeButton(@"Copy Logs", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(copyDiagnostics));
     [_logsContainer addArrangedSubview:copyDiagnostics];
 
-    UILabel *footer = VCamMakeLabel(@"Press Volume Up + Volume Down together to open or close VCam.",
+    UILabel *footer = VCamMakeLabel(@"Open: tap the floating VCam button, or press Volume Up + Volume Down together (not the side/power button).",
                                     [UIFont systemFontOfSize:12], [UIColor colorWithWhite:1 alpha:0.60]);
     [stack addArrangedSubview:footer];
 
@@ -436,14 +436,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingControl.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 52.0,
                                         UIScreen.mainScreen.bounds.size.height * 0.68,
                                         38.0, 38.0);
-    // Keep the floating Control button hidden after startup. Users can show it
-    // explicitly from the main VCam menu using the Show Control button.
-    _floatingControl.hidden = YES;
-    [_floatingControl addTarget:self action:@selector(toggleFloatingPanel) forControlEvents:UIControlEventTouchUpInside];
-    UILongPressGestureRecognizer *openMenuPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openMainMenuFromControl:)];
-    openMenuPress.minimumPressDuration = 0.65;
-    openMenuPress.cancelsTouchesInView = YES;
-    [_floatingControl addGestureRecognizer:openMenuPress];
+    // Always show the floating button on RootHide/iOS 17 so the menu is reachable
+    // even when volume-chord hooks are delayed or unavailable.
+    _floatingControl.hidden = NO;
+    [_floatingControl addTarget:self action:@selector(openMainMenuFromTap) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *openPanelPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openFloatingPanelFromControl:)];
+    openPanelPress.minimumPressDuration = 0.45;
+    openPanelPress.cancelsTouchesInView = YES;
+    [_floatingControl addGestureRecognizer:openPanelPress];
     [self.view addSubview:_floatingControl];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloatingControl:)];
@@ -546,10 +546,16 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingPanel.frame = CGRectMake(x, y, panelWidth, panelHeight);
 }
 
-- (void)openMainMenuFromControl:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        [VCamMenuPresenter showMenu];
-    }
+- (void)openMainMenuFromTap {
+    [VCamMenuPresenter showMenu];
+}
+
+- (void)openFloatingPanelFromControl:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    _floatingPanel.hidden = NO;
+    [self layoutFloatingPanel];
+    [self.view bringSubviewToFront:_floatingPanel];
+    [self.view bringSubviewToFront:_floatingControl];
 }
 
 - (void)toggleFloatingPanel {

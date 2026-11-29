@@ -15,7 +15,7 @@ NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
 NSString * const VCamMirroredKey = @"Mirrored";
 NSString * const VCamLoopVideoKey = @"LoopVideo";
-NSString * const VCamRuntimeVersion = @"0.2.3";
+NSString * const VCamRuntimeVersion = @"0.2.4";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.

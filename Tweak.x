@@ -13,9 +13,66 @@
 // Still-image nodes cover photo capture paths that never call emitSampleBuffer:
 // on the live preview output. Install those hooks opportunistically when present.
 
-static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSString *pathLabel) {
+static NSString *VCamCameraPositionForOutput(id output) {
+    if (!output) return @"unknown";
+    @try {
+        id node = nil;
+        if ([output respondsToSelector:sel_registerName("node")]) {
+            node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
+        }
+        for (NSInteger depth = 0; node && depth < 10; depth++) {
+            NSArray<NSString *> *keys = @[@"position", @"cameraPosition", @"devicePosition", @"portType", @"captureDevice", @"sourceDevice"];
+            for (NSString *key in keys) {
+                @try {
+                    id value = [node valueForKey:key];
+                    if ([value respondsToSelector:@selector(integerValue)] && ![value isKindOfClass:NSString.class]) {
+                        // AVCaptureDevicePosition: Back=1, Front=2
+                        NSInteger position = [value integerValue];
+                        if (position == 2) return @"front";
+                        if (position == 1) return @"back";
+                    }
+                    if ([value isKindOfClass:NSString.class]) {
+                        NSString *text = [(NSString *)value lowercaseString];
+                        if ([text containsString:@"front"]) return @"front";
+                        if ([text containsString:@"back"] || [text containsString:@"rear"]) return @"back";
+                    }
+                    if (value && [value respondsToSelector:sel_registerName("position")]) {
+                        NSInteger position = ((NSInteger (*)(id, SEL))objc_msgSend)(value, sel_registerName("position"));
+                        if (position == 2) return @"front";
+                        if (position == 1) return @"back";
+                    }
+                } @catch (__unused NSException *exception) {
+                }
+            }
+
+            if ([node respondsToSelector:sel_registerName("inputNode")]) {
+                node = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("inputNode"));
+            } else if ([node respondsToSelector:sel_registerName("sourceNode")]) {
+                node = ((id (*)(id, SEL))objc_msgSend)(node, sel_registerName("sourceNode"));
+            } else {
+                break;
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return @"unknown";
+}
+
+static BOOL VCamShouldReplaceCamera(id output) {
+    NSString *target = VCamCopySetting(VCamCameraTargetKey);
+    if (![target isKindOfClass:NSString.class] || target.length == 0 || [target isEqualToString:@"both"]) {
+        return YES;
+    }
+    NSString *position = VCamCameraPositionForOutput(output);
+    VCamSetRuntimeStatus(@"lastCameraPosition", position);
+    if ([position isEqualToString:@"unknown"]) return YES;
+    return [position isEqualToString:target];
+}
+
+static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, id output, NSString *pathLabel) {
     CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
+    if (!VCamShouldReplaceCamera(output)) return;
 
     static dispatch_once_t sFirstVideoBuffer;
     dispatch_once(&sFirstVideoBuffer, ^{
@@ -26,6 +83,7 @@ static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSStrin
         VCamSetRuntimeStatus(@"firstCameraFrameAt", [NSDate date]);
         VCamSetRuntimeStatus(@"cameraFrameSize", dimensions);
         VCamSetRuntimeStatus(@"cameraHookPath", pathLabel ?: @"unknown");
+        VCamSetRuntimeStatus(@"lastCameraPosition", VCamCameraPositionForOutput(output));
         NSLog(@"[VCam] first video frame reached %@ (%@)", pathLabel ?: @"hook", dimensions);
     });
 
@@ -54,7 +112,7 @@ static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSStrin
         return;
     }
 
-    VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWNodeOutput.emitSampleBuffer");
+    VCamReplaceVideoSampleBuffer(sampleBuffer, self, @"BWNodeOutput.emitSampleBuffer");
     %orig(sampleBuffer);
 }
 
@@ -67,7 +125,7 @@ static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSStrin
 
 - (void)renderSampleBuffer:(CMSampleBufferRef)sampleBuffer forInput:(id)input {
     if (sampleBuffer) {
-        VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWStillImageScalerNode.renderSampleBuffer");
+        VCamReplaceVideoSampleBuffer(sampleBuffer, self, @"BWStillImageScalerNode.renderSampleBuffer");
     }
     %orig(sampleBuffer, input);
 }
@@ -81,7 +139,7 @@ static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, NSStrin
 
 - (void)renderSampleBuffer:(CMSampleBufferRef)sampleBuffer forInput:(id)input {
     if (sampleBuffer) {
-        VCamReplaceVideoSampleBuffer(sampleBuffer, @"BWPhotoEncoderNode.renderSampleBuffer");
+        VCamReplaceVideoSampleBuffer(sampleBuffer, self, @"BWPhotoEncoderNode.renderSampleBuffer");
     }
     %orig(sampleBuffer, input);
 }

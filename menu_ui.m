@@ -28,9 +28,10 @@
 
     if (self.floatingPanel && !self.floatingPanel.hidden) {
         CGPoint panelPoint = [self.floatingPanel convertPoint:point fromView:self];
-        UIView *candidate = [self.floatingPanel hitTest:panelPoint withEvent:nil];
-        for (UIView *view = candidate; view && view != self.floatingPanel; view = view.superview) {
-            if ([view isKindOfClass:UIControl.class]) return view;
+        if (CGRectContainsPoint(self.floatingPanel.bounds, panelPoint)) {
+            UIView *candidate = [self.floatingPanel hitTest:panelPoint withEvent:nil];
+            if (candidate) return candidate;
+            return self.floatingPanel;
         }
     }
     return nil;
@@ -163,6 +164,90 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     return label;
 }
 
+@interface VCamJoystickView : UIView
+@property (nonatomic, copy, nullable) void (^onMove)(CGFloat normalizedX, CGFloat normalizedY);
+@property (nonatomic, copy, nullable) void (^onEnd)(void);
+@end
+
+@implementation VCamJoystickView {
+    UIView *_knob;
+    CGFloat _radius;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return self;
+    self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    self.layer.cornerRadius = CGRectGetWidth(frame) / 2.0;
+    self.layer.borderWidth = 1.0;
+    self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+    self.userInteractionEnabled = YES;
+    _radius = MIN(CGRectGetWidth(frame), CGRectGetHeight(frame)) * 0.5 - 4.0;
+    _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 34, 34)];
+    _knob.backgroundColor = [UIColor colorWithRed:0.25 green:0.72 blue:1.0 alpha:1.0];
+    _knob.layer.cornerRadius = 17.0;
+    _knob.layer.shadowColor = UIColor.blackColor.CGColor;
+    _knob.layer.shadowOpacity = 0.35;
+    _knob.layer.shadowRadius = 4.0;
+    _knob.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    [self addSubview:_knob];
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.layer.cornerRadius = MIN(CGRectGetWidth(self.bounds), CGRectGetHeight(self.bounds)) / 2.0;
+    _radius = MIN(CGRectGetWidth(self.bounds), CGRectGetHeight(self.bounds)) * 0.5 - 4.0;
+    if (!self.gestureRecognizers.count) {
+        // Keep knob centered until the first drag.
+        _knob.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    }
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self moveKnobWithTouch:touches.anyObject];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self moveKnobWithTouch:touches.anyObject];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    [self resetKnob];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    [self resetKnob];
+}
+
+- (void)moveKnobWithTouch:(UITouch *)touch {
+    if (!touch) return;
+    CGPoint point = [touch locationInView:self];
+    CGPoint center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CGFloat dx = point.x - center.x;
+    CGFloat dy = point.y - center.y;
+    CGFloat distance = hypot(dx, dy);
+    if (distance > _radius && distance > 0.001) {
+        dx = dx * (_radius / distance);
+        dy = dy * (_radius / distance);
+    }
+    _knob.center = CGPointMake(center.x + dx, center.y + dy);
+    CGFloat nx = (CGFloat)(dx / MAX(_radius, 1.0));
+    CGFloat ny = (CGFloat)(dy / MAX(_radius, 1.0));
+    if (self.onMove) self.onMove(nx, ny);
+}
+
+- (void)resetKnob {
+    [UIView animateWithDuration:0.12 animations:^{
+        self->_knob.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    }];
+    if (self.onEnd) self.onEnd();
+}
+@end
+
 @implementation VCamMenuViewController {
     UILabel *_statusLabel;
     UILabel *_diagnosticLabel;
@@ -171,6 +256,13 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *_videoButton;
     UIButton *_mirrorButton;
     UIButton *_loopButton;
+    UIButton *_fillButton;
+    UIButton *_frontButton;
+    UIButton *_backButton;
+    UIButton *_bothButton;
+    UISlider *_zoomSlider;
+    UILabel *_zoomValueLabel;
+    VCamJoystickView *_joystick;
     UIButton *_logsButton;
     UIButton *_settingsButton;
     UIStackView *_settingsContainer;
@@ -318,8 +410,24 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [quickOptions addArrangedSubview:loopOption];
     [stack addArrangedSubview:quickOptions];
 
+    UILabel *cameraTargetTitle = VCamMakeLabel(@"Replace on camera", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.72]);
+    [stack addArrangedSubview:cameraTargetTitle];
+    UIStackView *cameraTargetRow = [[UIStackView alloc] init];
+    cameraTargetRow.axis = UILayoutConstraintAxisHorizontal;
+    cameraTargetRow.spacing = 8;
+    cameraTargetRow.distribution = UIStackViewDistributionFillEqually;
+    _frontButton = VCamMakeButton(@"Front", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectFrontCamera));
+    _backButton = VCamMakeButton(@"Back", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectBackCamera));
+    _bothButton = VCamMakeButton(@"Both", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectBothCameras));
+    [cameraTargetRow addArrangedSubview:_frontButton];
+    [cameraTargetRow addArrangedSubview:_backButton];
+    [cameraTargetRow addArrangedSubview:_bothButton];
+    [stack addArrangedSubview:cameraTargetRow];
+
     _controlVisibilityButton = VCamMakeButton(@"Hide Control", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleFloatingControlVisibility));
     [stack addArrangedSubview:_controlVisibilityButton];
+    UIButton *openControls = VCamMakeButton(@"Open Movement Controls", [UIColor colorWithRed:0.12 green:0.55 blue:0.62 alpha:1], self, @selector(showFloatingControls));
+    [stack addArrangedSubview:openControls];
 
     _settingsButton = VCamMakeButton(@"Settings", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleSettings));
     [stack addArrangedSubview:_settingsButton];
@@ -387,7 +495,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *copyDiagnostics = VCamMakeButton(@"Copy Logs", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(copyDiagnostics));
     [_logsContainer addArrangedSubview:copyDiagnostics];
 
-    UILabel *footer = VCamMakeLabel(@"Open: tap the floating VCam button, or press Volume Up + Volume Down together (not the side/power button).",
+    UILabel *footer = VCamMakeLabel(@"Tap the floating button for joystick/zoom controls. Long-press it for this menu. Volume Up+Down also toggles the menu.",
                                     [UIFont systemFontOfSize:12], [UIColor colorWithWhite:1 alpha:0.60]);
     [stack addArrangedSubview:footer];
 
@@ -434,16 +542,15 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingControl.layer.shadowRadius = 7;
     _floatingControl.layer.shadowOffset = CGSizeMake(0, 2);
     _floatingControl.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 52.0,
-                                        UIScreen.mainScreen.bounds.size.height * 0.68,
+                                        UIScreen.mainScreen.bounds.size.height * 0.62,
                                         38.0, 38.0);
-    // Always show the floating button on RootHide/iOS 17 so the menu is reachable
-    // even when volume-chord hooks are delayed or unavailable.
+    // Always show the floating button so movement controls stay one tap away.
     _floatingControl.hidden = NO;
-    [_floatingControl addTarget:self action:@selector(openMainMenuFromTap) forControlEvents:UIControlEventTouchUpInside];
-    UILongPressGestureRecognizer *openPanelPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openFloatingPanelFromControl:)];
-    openPanelPress.minimumPressDuration = 0.45;
-    openPanelPress.cancelsTouchesInView = YES;
-    [_floatingControl addGestureRecognizer:openPanelPress];
+    [_floatingControl addTarget:self action:@selector(showFloatingControls) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *openMenuPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openMainMenuFromControl:)];
+    openMenuPress.minimumPressDuration = 0.45;
+    openMenuPress.cancelsTouchesInView = YES;
+    [_floatingControl addGestureRecognizer:openMenuPress];
     [self.view addSubview:_floatingControl];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloatingControl:)];
@@ -451,76 +558,115 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [_floatingControl addGestureRecognizer:pan];
 
     UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark]];
-    panel.frame = CGRectMake(0, 0, 140, 286);
-    panel.layer.cornerRadius = 15;
+    panel.frame = CGRectMake(0, 0, 250, 360);
+    panel.layer.cornerRadius = 16;
     panel.layer.masksToBounds = YES;
-    panel.layer.borderWidth = 1;
-    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+    panel.layer.borderWidth = 1.2;
+    panel.layer.borderColor = [UIColor colorWithRed:0.25 green:0.85 blue:0.90 alpha:0.85].CGColor;
     panel.hidden = YES;
     _floatingPanel = panel;
     [self.view addSubview:panel];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 5;
+    stack.spacing = 8;
     stack.alignment = UIStackViewAlignmentFill;
-    stack.distribution = UIStackViewDistributionFillEqually;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [panel.contentView addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:8],
-        [stack.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-8],
-        [stack.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:8],
-        [stack.bottomAnchor constraintEqualToAnchor:panel.contentView.bottomAnchor constant:-8]
+        [stack.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:10],
+        [stack.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-10],
+        [stack.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:10],
+        [stack.bottomAnchor constraintEqualToAnchor:panel.contentView.bottomAnchor constant:-10]
     ]];
 
-    // Rotation and mirror row: these are immediate framing controls.
-    UIStackView *row1 = [self horizontalRow];
-    [row1 addArrangedSubview:VCamMakeIconButton(@"rotate.left", @"Rotate left", self, @selector(rotateLeft))];
-    [row1 addArrangedSubview:VCamMakeIconButton(@"rotate.right", @"Rotate right", self, @selector(rotateRight))];
+    UILabel *title = VCamMakeLabel(@"Movement Controls", [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold], UIColor.whiteColor);
+    [stack addArrangedSubview:title];
+
+    UIStackView *cameraRow = [self horizontalRow];
+    UIButton *front = VCamMakeButton(@"Front", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectFrontCamera));
+    UIButton *back = VCamMakeButton(@"Back", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectBackCamera));
+    UIButton *both = VCamMakeButton(@"Both", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectBothCameras));
+    front.tag = 801; back.tag = 802; both.tag = 803;
+    front.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    back.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    both.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    [cameraRow addArrangedSubview:front];
+    [cameraRow addArrangedSubview:back];
+    [cameraRow addArrangedSubview:both];
+    [stack addArrangedSubview:cameraRow];
+
+    _zoomValueLabel = VCamMakeLabel(@"Zoom: 1.00×", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.85]);
+    [stack addArrangedSubview:_zoomValueLabel];
+    UIStackView *zoomRow = [self horizontalRow];
+    [zoomRow addArrangedSubview:VCamMakeIconButton(@"minus.magnifyingglass", @"Zoom out", self, @selector(zoomOut))];
+    _zoomSlider = [[UISlider alloc] init];
+    _zoomSlider.minimumValue = 0.1;
+    _zoomSlider.maximumValue = 10.0;
+    _zoomSlider.value = 1.0;
+    _zoomSlider.continuous = YES;
+    [_zoomSlider addTarget:self action:@selector(zoomSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [zoomRow addArrangedSubview:_zoomSlider];
+    [zoomRow addArrangedSubview:VCamMakeIconButton(@"plus.magnifyingglass", @"Zoom in", self, @selector(zoomIn))];
+    [stack addArrangedSubview:zoomRow];
+
+    UIStackView *motionRow = [[UIStackView alloc] init];
+    motionRow.axis = UILayoutConstraintAxisHorizontal;
+    motionRow.spacing = 10;
+    motionRow.alignment = UIStackViewAlignmentCenter;
+    motionRow.distribution = UIStackViewDistributionFill;
+    [stack addArrangedSubview:motionRow];
+
+    _joystick = [[VCamJoystickView alloc] initWithFrame:CGRectMake(0, 0, 110, 110)];
+    _joystick.translatesAutoresizingMaskIntoConstraints = NO;
+    [_joystick.widthAnchor constraintEqualToConstant:110].active = YES;
+    [_joystick.heightAnchor constraintEqualToConstant:110].active = YES;
+    __weak typeof(self) weakSelf = self;
+    _joystick.onMove = ^(CGFloat nx, CGFloat ny) {
+        [weakSelf applyJoystickX:nx y:ny];
+    };
+    [motionRow addArrangedSubview:_joystick];
+
+    UIStackView *sideStack = [[UIStackView alloc] init];
+    sideStack.axis = UILayoutConstraintAxisVertical;
+    sideStack.spacing = 6;
+    sideStack.distribution = UIStackViewDistributionFillEqually;
+    [motionRow addArrangedSubview:sideStack];
+
+    UIStackView *rotateRow = [self horizontalRow];
+    [rotateRow addArrangedSubview:VCamMakeIconButton(@"rotate.left", @"Rotate left", self, @selector(rotateLeft))];
+    [rotateRow addArrangedSubview:VCamMakeIconButton(@"rotate.right", @"Rotate right", self, @selector(rotateRight))];
+    [sideStack addArrangedSubview:rotateRow];
+
+    UIStackView *toolRow = [self horizontalRow];
     _mirrorButton = VCamMakeIconButton(@"rectangle.lefthalf.inset.filled", @"Mirror media", self, @selector(toggleMirror));
-    [row1 addArrangedSubview:_mirrorButton];
+    [toolRow addArrangedSubview:_mirrorButton];
+    [toolRow addArrangedSubview:VCamMakeIconButton(@"scope", @"Reset position", self, @selector(resetPosition))];
+    [sideStack addArrangedSubview:toolRow];
 
-    // Direction pad: up / left-reset-right / down, in their expected positions.
-    UIStackView *row2 = [self horizontalRow];
-    [row2 addArrangedSubview:[self spacer]];
-    [row2 addArrangedSubview:VCamMakeIconButton(@"arrow.up", @"Move up", self, @selector(moveUp))];
-    [row2 addArrangedSubview:[self spacer]];
-
-    UIStackView *row3 = [self horizontalRow];
-    [row3 addArrangedSubview:VCamMakeIconButton(@"arrow.left", @"Move left", self, @selector(moveLeft))];
-    [row3 addArrangedSubview:VCamMakeIconButton(@"scope", @"Reset position", self, @selector(resetPosition))];
-    [row3 addArrangedSubview:VCamMakeIconButton(@"arrow.right", @"Move right", self, @selector(moveRight))];
-
-    UIStackView *row4 = [self horizontalRow];
-    [row4 addArrangedSubview:[self spacer]];
-    [row4 addArrangedSubview:VCamMakeIconButton(@"arrow.down", @"Move down", self, @selector(moveDown))];
-    [row4 addArrangedSubview:[self spacer]];
-
-    UIStackView *row5 = [self horizontalRow];
-    [row5 addArrangedSubview:VCamMakeIconButton(@"minus.magnifyingglass", @"Zoom out", self, @selector(zoomOut))];
-    [row5 addArrangedSubview:VCamMakeIconButton(@"plus.magnifyingglass", @"Zoom in", self, @selector(zoomIn))];
+    UIStackView *playRow = [self horizontalRow];
     _videoButton = VCamMakeIconButton(@"pause.fill", @"Pause video", self, @selector(toggleVideoPlayback));
-    [row5 addArrangedSubview:_videoButton];
-
-    UIStackView *row6 = [self horizontalRow];
     _loopButton = VCamMakeIconButton(@"repeat", @"Toggle video loop", self, @selector(toggleVideoLoop));
-    [row6 addArrangedSubview:_loopButton];
-    [row6 addArrangedSubview:VCamMakeIconButton(@"eye.slash", @"Hide floating control", self, @selector(hideFloatingControl))];
-    [row6 addArrangedSubview:VCamMakeIconButton(@"xmark", @"Close controls", self, @selector(toggleFloatingPanel))];
+    [playRow addArrangedSubview:_videoButton];
+    [playRow addArrangedSubview:_loopButton];
+    [sideStack addArrangedSubview:playRow];
 
-    [stack addArrangedSubview:row1];
-    [stack addArrangedSubview:row2];
-    [stack addArrangedSubview:row3];
-    [stack addArrangedSubview:row4];
-    [stack addArrangedSubview:row5];
-    [stack addArrangedSubview:row6];
+    UIStackView *bottomRow = [self horizontalRow];
+    _fillButton = VCamMakeButton(@"Fill", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleFillMode));
+    _fillButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    [bottomRow addArrangedSubview:_fillButton];
+    [bottomRow addArrangedSubview:VCamMakeButton(@"Menu", [UIColor colorWithRed:0.20 green:0.42 blue:0.86 alpha:1], self, @selector(openMainMenuFromTap))];
+    [bottomRow addArrangedSubview:VCamMakeButton(@"Close", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleFloatingPanel))];
+    [stack addArrangedSubview:bottomRow];
 
     _passThroughView.floatingControl = _floatingControl;
     _passThroughView.floatingPanel = _floatingPanel;
     [self updateControlVisibilityButton];
     [self updateVideoButton];
     [self updateTransformButtons];
+    [self updateCameraTargetButtons];
+    [self updateZoomControls];
+    [self updateFillButton];
     [self.view bringSubviewToFront:_floatingPanel];
     [self.view bringSubviewToFront:_floatingControl];
 }
@@ -550,10 +696,18 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [VCamMenuPresenter showMenu];
 }
 
-- (void)openFloatingPanelFromControl:(UILongPressGestureRecognizer *)gesture {
+- (void)openMainMenuFromControl:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
+    [VCamMenuPresenter showMenu];
+}
+
+- (void)showFloatingControls {
     _floatingPanel.hidden = NO;
     [self layoutFloatingPanel];
+    [self updateZoomControls];
+    [self updateCameraTargetButtons];
+    [self updateFillButton];
+    [self updateTransformButtons];
     [self.view bringSubviewToFront:_floatingPanel];
     [self.view bringSubviewToFront:_floatingControl];
 }
@@ -561,8 +715,87 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 - (void)toggleFloatingPanel {
     _floatingPanel.hidden = !_floatingPanel.hidden;
     [self layoutFloatingPanel];
-    if (!_floatingPanel.hidden) [self.view bringSubviewToFront:_floatingPanel];
+    if (!_floatingPanel.hidden) {
+        [self updateZoomControls];
+        [self updateCameraTargetButtons];
+        [self updateFillButton];
+        [self.view bringSubviewToFront:_floatingPanel];
+    }
     [self.view bringSubviewToFront:_floatingControl];
+}
+
+- (void)applyJoystickX:(CGFloat)nx y:(CGFloat)ny {
+    // Joystick is screen-space: +X right, +Y down. Map onto buffer axes the
+    // same way the D-pad does (portrait camera buffers are rotated).
+    CGFloat step = MAX(0.01, VCamCurrentMoveStep() * 1.8);
+    CGFloat x = [VCamCopySetting(VCamOffsetXKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetXKey) doubleValue] : 0.0;
+    CGFloat y = [VCamCopySetting(VCamOffsetYKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetYKey) doubleValue] : 0.0;
+    x = MAX(-1.0, MIN(1.0, x + (-ny) * step));
+    y = MAX(-1.0, MIN(1.0, y + nx * step));
+    VCamSetSetting(VCamOffsetXKey, @(x));
+    VCamSetSetting(VCamOffsetYKey, @(y));
+}
+
+- (void)selectFrontCamera {
+    VCamSetSetting(VCamCameraTargetKey, @"front");
+    [self updateCameraTargetButtons];
+}
+
+- (void)selectBackCamera {
+    VCamSetSetting(VCamCameraTargetKey, @"back");
+    [self updateCameraTargetButtons];
+}
+
+- (void)selectBothCameras {
+    VCamSetSetting(VCamCameraTargetKey, @"both");
+    [self updateCameraTargetButtons];
+}
+
+- (void)updateCameraTargetButtons {
+    NSString *target = VCamCopySetting(VCamCameraTargetKey);
+    if (![target isKindOfClass:NSString.class] || target.length == 0) target = @"both";
+    UIColor *idle = [UIColor colorWithWhite:1 alpha:0.12];
+    UIColor *active = [UIColor colorWithRed:0.12 green:0.55 blue:0.62 alpha:1.0];
+    void (^paint)(UIButton *, BOOL) = ^(UIButton *button, BOOL on) {
+        if (!button) return;
+        button.backgroundColor = on ? active : idle;
+    };
+    paint(_frontButton, [target isEqualToString:@"front"]);
+    paint(_backButton, [target isEqualToString:@"back"]);
+    paint(_bothButton, [target isEqualToString:@"both"]);
+    paint([self.view viewWithTag:801], [target isEqualToString:@"front"]);
+    paint([self.view viewWithTag:802], [target isEqualToString:@"back"]);
+    paint([self.view viewWithTag:803], [target isEqualToString:@"both"]);
+}
+
+- (void)toggleFillMode {
+    NSString *mode = VCamCopySetting(VCamFillModeKey);
+    BOOL currentlyFill = ![mode isKindOfClass:NSString.class] || ![mode isEqualToString:@"fit"];
+    VCamSetSetting(VCamFillModeKey, currentlyFill ? @"fit" : @"fill");
+    [self updateFillButton];
+}
+
+- (void)updateFillButton {
+    if (!_fillButton) return;
+    NSString *mode = VCamCopySetting(VCamFillModeKey);
+    BOOL fill = ![mode isKindOfClass:NSString.class] || ![mode isEqualToString:@"fit"];
+    [_fillButton setTitle:(fill ? @"Fill" : @"Fit") forState:UIControlStateNormal];
+    _fillButton.backgroundColor = fill
+        ? [UIColor colorWithRed:0.12 green:0.55 blue:0.62 alpha:1.0]
+        : [UIColor colorWithWhite:1 alpha:0.12];
+}
+
+- (void)zoomSliderChanged:(UISlider *)slider {
+    CGFloat value = MAX(0.1, MIN(10.0, slider.value));
+    VCamSetSetting(VCamZoomKey, @(value));
+    [self updateZoomControls];
+}
+
+- (void)updateZoomControls {
+    CGFloat zoom = [VCamCopySetting(VCamZoomKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamZoomKey) doubleValue] : 1.0;
+    zoom = MAX(0.1, MIN(10.0, zoom));
+    if (_zoomSlider && fabs(_zoomSlider.value - zoom) > 0.001) _zoomSlider.value = zoom;
+    if (_zoomValueLabel) _zoomValueLabel.text = [NSString stringWithFormat:@"Zoom: %.2f×", zoom];
 }
 
 - (void)updateControlVisibilityButton {
@@ -603,6 +836,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [mirrorOption setTitle:(mirrored ? @"Mirror: On" : @"Mirror: Off") forState:UIControlStateNormal];
     [loopOption setTitle:(loopEnabled ? @"Loop: On" : @"Loop: Off") forState:UIControlStateNormal];
     if (_mirrorButton) _mirrorButton.tintColor = mirrored ? [UIColor colorWithRed:0.38 green:0.75 blue:1 alpha:1] : UIColor.whiteColor;
+    [self updateZoomControls];
+    [self updateCameraTargetButtons];
+    [self updateFillButton];
     if (_loopButton) {
         NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);
         BOOL isVideo = [mediaType isEqualToString:@"video"];
@@ -760,6 +996,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"Video frame pump: %@ (%@)", videoPump.uppercaseString, videoFrameSize],
         mediaLine,
         outputLine,
+        [NSString stringWithFormat:@"Camera target: %@",
+         [runtime[@"cameraTarget"] isKindOfClass:NSString.class] ? [runtime[@"cameraTarget"] uppercaseString] : @"BOTH"],
+        [NSString stringWithFormat:@"Detected camera: %@",
+         [runtime[@"lastCameraPosition"] isKindOfClass:NSString.class] ? [runtime[@"lastCameraPosition"] uppercaseString] : @"WAITING"],
         @"Camera coverage: front/rear live preview + still capture when available"
     ]];
     if (hookDetail.length) [lines addObject:[@"Hook detail: " stringByAppendingString:hookDetail]];
@@ -889,6 +1129,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
     if (!VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
     if (!VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
+    if (!VCamCopySetting(VCamCameraTargetKey)) VCamSetSetting(VCamCameraTargetKey, @"both");
+    if (!VCamCopySetting(VCamFillModeKey)) VCamSetSetting(VCamFillModeKey, @"fill");
     if (!VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
     if (!VCamCopySetting(VCamMirroredKey)) VCamSetSetting(VCamMirroredKey, @NO);
 
@@ -1161,8 +1403,16 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSInteger value = [VCamCopySetting(VCamRotationKey) integerValue];
     VCamSetSetting(VCamRotationKey, @((value - 90 + 360) % 360));
 }
-- (void)zoomIn { CGFloat value = [VCamCopySetting(VCamZoomKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamZoomKey) doubleValue] : 1.0; VCamSetSetting(VCamZoomKey, @(MIN(10.0, value + VCamCurrentZoomStep()))); }
-- (void)zoomOut { CGFloat value = [VCamCopySetting(VCamZoomKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamZoomKey) doubleValue] : 1.0; VCamSetSetting(VCamZoomKey, @(MAX(0.1, value - VCamCurrentZoomStep()))); }
+- (void)zoomIn {
+    CGFloat value = [VCamCopySetting(VCamZoomKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamZoomKey) doubleValue] : 1.0;
+    VCamSetSetting(VCamZoomKey, @(MIN(10.0, value + VCamCurrentZoomStep())));
+    [self updateZoomControls];
+}
+- (void)zoomOut {
+    CGFloat value = [VCamCopySetting(VCamZoomKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamZoomKey) doubleValue] : 1.0;
+    VCamSetSetting(VCamZoomKey, @(MAX(0.1, value - VCamCurrentZoomStep())));
+    [self updateZoomControls];
+}
 @end
 
 @implementation VCamMenuPresenter

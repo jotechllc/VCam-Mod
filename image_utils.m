@@ -37,6 +37,8 @@ static CGFloat sOffsetY = 0.0;
 static CGFloat sZoom = 1.0;
 static NSInteger sRotation = 0;
 static BOOL sMirrored = NO;
+static BOOL sFillMode = YES; // YES = aspect fill, NO = aspect fit
+static NSString *sCameraTarget = nil; // both | front | back
 static NSUInteger sRefreshTicks = 0;
 static NSUInteger sLoadGeneration = 0;
 static BOOL sHasReadSettings = NO;
@@ -380,8 +382,24 @@ void loadReplacementMedia(void) {
     @synchronized (sLock) {
         sLastCameraFrameAt = CACurrentMediaTime();
         sRefreshTicks++;
-        if (sHasReadSettings && (sRefreshTicks % 10) != 0) return;
+        // Transform controls (joystick/zoom) must refresh every frame for smooth motion.
+        // Heavier media-path work still only runs every 10th callback below.
+        BOOL heavyRefresh = !sHasReadSettings || (sRefreshTicks % 10) == 0;
         sHasReadSettings = YES;
+
+        sOffsetX = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetXKey), 0.0)));
+        sOffsetY = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetYKey), 0.0)));
+        sZoom = MAX(0.1, MIN(10.0, VCamNumber(VCamCopySetting(VCamZoomKey), 1.0)));
+        sRotation = (NSInteger)VCamNumber(VCamCopySetting(VCamRotationKey), 0);
+        sMirrored = [VCamCopySetting(VCamMirroredKey) boolValue];
+        NSString *fillMode = VCamCopySetting(VCamFillModeKey);
+        sFillMode = ![fillMode isKindOfClass:NSString.class] || ![fillMode isEqualToString:@"fit"];
+        NSString *cameraTarget = VCamCopySetting(VCamCameraTargetKey);
+        sCameraTarget = ([cameraTarget isKindOfClass:NSString.class] && cameraTarget.length)
+            ? [cameraTarget copy]
+            : @"both";
+
+        if (!heavyRefresh) return;
 
         id enabledValue = VCamCopySetting(VCamEnabledKey);
         if (enabledValue) {
@@ -394,11 +412,8 @@ void loadReplacementMedia(void) {
             VCamSetRuntimeStatus(@"enabledSettingRead", @"transient-miss-kept-last-value");
         }
         VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
-        sOffsetX = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetXKey), 0.0)));
-        sOffsetY = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetYKey), 0.0)));
-        sZoom = MAX(0.1, MIN(10.0, VCamNumber(VCamCopySetting(VCamZoomKey), 1.0)));
-        sRotation = (NSInteger)VCamNumber(VCamCopySetting(VCamRotationKey), 0);
-        sMirrored = [VCamCopySetting(VCamMirroredKey) boolValue];
+        VCamSetRuntimeStatus(@"cameraTarget", sCameraTarget ?: @"both");
+        VCamSetRuntimeStatus(@"fillMode", sFillMode ? @"fill" : @"fit");
         BOOL videoPaused = [VCamCopySetting(VCamVideoPausedKey) boolValue];
 
         id pathValue = VCamCopySetting(VCamMediaPathKey);
@@ -543,6 +558,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     CGFloat zoomValue = 1.0;
     NSInteger rotationValue = 0;
     BOOL mirroredValue = NO;
+    BOOL fillModeValue = YES;
     CIContext *renderContext = nil;
     CGColorSpaceRef renderColorSpace = NULL;
 
@@ -556,6 +572,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         zoomValue = sZoom;
         rotationValue = sRotation;
         mirroredValue = sMirrored;
+        fillModeValue = sFillMode;
         renderContext = sRenderContext;
         renderColorSpace = sRenderColorSpace;
     }
@@ -607,8 +624,9 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     if (fabs(radians) > 0.0001) source = [source imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
 
     CGRect rotatedExtent = source.extent;
-    CGFloat fitScale = MAX((CGFloat)targetWidth / MAX(rotatedExtent.size.width, 1.0),
-                           (CGFloat)targetHeight / MAX(rotatedExtent.size.height, 1.0));
+    CGFloat widthScale = (CGFloat)targetWidth / MAX(rotatedExtent.size.width, 1.0);
+    CGFloat heightScale = (CGFloat)targetHeight / MAX(rotatedExtent.size.height, 1.0);
+    CGFloat fitScale = fillModeValue ? MAX(widthScale, heightScale) : MIN(widthScale, heightScale);
     CGFloat scale = fitScale * zoomValue;
     source = [source imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
     CGRect scaledExtent = source.extent;

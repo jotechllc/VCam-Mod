@@ -13,6 +13,8 @@ FOUNDATION_EXPORT NSString * const VCamZoomKey;
 FOUNDATION_EXPORT NSString * const VCamVideoPausedKey;
 FOUNDATION_EXPORT NSString * const VCamMirroredKey;
 FOUNDATION_EXPORT NSString * const VCamLoopVideoKey;
+FOUNDATION_EXPORT NSString * const VCamCameraTargetKey; // both | front | back
+FOUNDATION_EXPORT NSString * const VCamFillModeKey;     // fill | fit
 FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);

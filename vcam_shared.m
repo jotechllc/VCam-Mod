@@ -15,7 +15,9 @@ NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
 NSString * const VCamMirroredKey = @"Mirrored";
 NSString * const VCamLoopVideoKey = @"LoopVideo";
-NSString * const VCamRuntimeVersion = @"0.2.4";
+NSString * const VCamCameraTargetKey = @"CameraTarget";
+NSString * const VCamFillModeKey = @"FillMode";
+NSString * const VCamRuntimeVersion = @"0.3.0";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -202,6 +204,7 @@ static id VCamDeserializeSettingValue(NSString *key, NSString *value) {
         [key isEqualToString:VCamMirroredKey] || [key isEqualToString:VCamLoopVideoKey]) return @([value boolValue]);
     if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey] || [key isEqualToString:VCamZoomKey]) return @([value doubleValue]);
     if ([key isEqualToString:VCamRotationKey]) return @([value integerValue]);
+    if ([key isEqualToString:VCamCameraTargetKey] || [key isEqualToString:VCamFillModeKey]) return value;
     return value;
 }
 

@@ -29,6 +29,7 @@ FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);
 FOUNDATION_EXPORT void VCamSetSetting(NSString *key, id _Nullable value);
 FOUNDATION_EXPORT void VCamRepublishAllSettings(void);
 FOUNDATION_EXPORT NSString *VCamMediaDirectory(void);
+FOUNDATION_EXPORT NSString * _Nullable VCamEnsureMediaDirectory(NSError * _Nullable * _Nullable error);
 
 // Runtime status is published by mediaserverd through Darwin notify (cross-sandbox), with a plist as supplemental detail.
 FOUNDATION_EXPORT NSDictionary *VCamCopyRuntimeStatus(void);

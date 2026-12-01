@@ -648,17 +648,16 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _panelTranslation = CGPointZero;
     _panelOrientationAngle = 0.0;
 
+    // Only the chrome is draggable — a panel-wide pan can eat button taps
+    // (Choose Photo / Video) depending on touch delivery order.
     UIPanGestureRecognizer *chromePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenuPanel:)];
     chromePan.maximumNumberOfTouches = 1;
+    chromePan.cancelsTouchesInView = NO;
     chromePan.delegate = self;
     [_dragChrome addGestureRecognizer:chromePan];
 
-    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenuPanel:)];
-    panelPan.maximumNumberOfTouches = 1;
-    panelPan.delegate = self;
-    [_panel addGestureRecognizer:panelPan];
-
     UIPinchGestureRecognizer *panelPinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinchMenuPanel:)];
+    panelPinch.cancelsTouchesInView = NO;
     panelPinch.delegate = self;
     [_panel addGestureRecognizer:panelPinch];
     [self refreshStatus];
@@ -1307,19 +1306,17 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     UIView *view = touch.view;
-    if ([gestureRecognizer isKindOfClass:UIPinchGestureRecognizer.class]) return YES;
-    if (gestureRecognizer.view == _dragChrome || view == _dragHandleLabel || [view isDescendantOfView:_dragChrome]) {
-        // Never steal the close button.
-        if ([view isKindOfClass:UIControl.class]) return NO;
+    if ([gestureRecognizer isKindOfClass:UIPinchGestureRecognizer.class]) {
+        // Pinch anywhere on the panel except active controls.
+        while (view) {
+            if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UISlider.class]) return NO;
+            view = view.superview;
+        }
         return YES;
     }
-    // Panel-wide pan: ignore buttons/sliders/scroll content controls so taps still work.
-    while (view && view != _panel) {
-        if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UISlider.class]) return NO;
-        if (view == _menuScrollView) return NO;
-        view = view.superview;
-    }
-    return YES;
+    // Pan only from the drag chrome; never from buttons.
+    if ([view isKindOfClass:UIControl.class]) return NO;
+    return gestureRecognizer.view == _dragChrome || [view isDescendantOfView:_dragChrome];
 }
 
 - (void)forceSyncToCamera {
@@ -1397,30 +1394,58 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)chooseMedia {
+    _statusLabel.text = @"Opening photo library…";
+    // PHPicker from the SpringBoard overlay needs a key window + full-screen
+    // presentation or the sheet can appear non-interactive / fail to return a file.
+    if (self.view.window && !self.view.window.isKeyWindow) {
+        [self.view.window makeKeyAndVisible];
+    }
     PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] init];
     configuration.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[[PHPickerFilter imagesFilter], [PHPickerFilter videosFilter]]];
     configuration.selectionLimit = 1;
+    if (@available(iOS 15.0, *)) {
+        configuration.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
+    }
     PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
     picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    picker.modalPresentationStyle = UIModalPresentationFullScreen;
+    UIViewController *presenter = self;
+    while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+    [presenter presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     PHPickerResult *result = results.firstObject;
     [picker dismissViewControllerAnimated:YES completion:^{
-        if (result) [self importProvider:result.itemProvider];
+        if (self.view.window && !self.view.window.isKeyWindow) {
+            [self.view.window makeKeyAndVisible];
+        }
+        [VCamMenuPresenter showMenu];
+        if (!result) {
+            self->_statusLabel.text = @"Media selection cancelled";
+            return;
+        }
+        [self importProvider:result.itemProvider];
     }];
 }
 
 - (void)finishImportAtPath:(NSString *)path mediaType:(NSString *)mediaType filename:(NSString *)filename {
     NSFileManager *fileManager = NSFileManager.defaultManager;
+    if (![[NSFileManager defaultManager] isReadableFileAtPath:path]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_statusLabel.text = @"Import failed — file missing after copy";
+        });
+        return;
+    }
     VCamSetSetting(VCamMediaTypeKey, mediaType);
     VCamSetSetting(VCamVideoPausedKey, @NO);
     VCamSetSetting(VCamLoopVideoKey, @YES);
     VCamSetSetting(VCamMediaPathKey, path);
     VCamSetSetting(VCamEnabledKey, @YES);
+    // Re-publish so an older empty Darwin MediaPath cannot hide this selection.
+    VCamRepublishAllSettings();
 
-    NSString *directory = VCamMediaDirectory();
+    NSString *directory = path.stringByDeletingLastPathComponent;
     for (NSString *existingName in [fileManager contentsOfDirectoryAtPath:directory error:nil]) {
         if (![existingName hasPrefix:@"media-"] || [existingName isEqualToString:filename]) continue;
         NSString *existingPath = [directory stringByAppendingPathComponent:existingName];
@@ -1593,10 +1618,41 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     }];
 }
 
+- (NSString *)preferredTypeIdentifierForProvider:(NSItemProvider *)provider isVideo:(BOOL *)isVideoOut {
+    NSArray<NSString *> *videoTypes = @[
+        VCamMovieTypeIdentifier,
+        @"public.mpeg-4",
+        @"com.apple.quicktime-movie",
+        @"public.avi",
+        @"public.mpeg"
+    ];
+    NSArray<NSString *> *imageTypes = @[
+        VCamImageTypeIdentifier,
+        @"public.jpeg",
+        @"public.png",
+        @"public.heic",
+        @"public.heif",
+        @"com.apple.live-photo"
+    ];
+    for (NSString *type in videoTypes) {
+        if ([provider hasItemConformingToTypeIdentifier:type]) {
+            if (isVideoOut) *isVideoOut = YES;
+            return type;
+        }
+    }
+    for (NSString *type in imageTypes) {
+        if ([provider hasItemConformingToTypeIdentifier:type]) {
+            if (isVideoOut) *isVideoOut = NO;
+            return type;
+        }
+    }
+    if (isVideoOut) *isVideoOut = NO;
+    return nil;
+}
+
 - (void)importProvider:(NSItemProvider *)provider {
-    NSString *typeIdentifier = nil;
-    if ([provider hasItemConformingToTypeIdentifier:VCamMovieTypeIdentifier]) typeIdentifier = VCamMovieTypeIdentifier;
-    else if ([provider hasItemConformingToTypeIdentifier:VCamImageTypeIdentifier]) typeIdentifier = VCamImageTypeIdentifier;
+    BOOL isVideo = NO;
+    NSString *typeIdentifier = [self preferredTypeIdentifierForProvider:provider isVideo:&isVideo];
     if (!typeIdentifier) {
         _statusLabel.text = @"Unsupported media type";
         return;
@@ -1604,44 +1660,49 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
     _statusLabel.text = @"Importing media…";
     [provider loadFileRepresentationForTypeIdentifier:typeIdentifier completionHandler:^(NSURL *temporaryURL, NSError *error) {
+        void (^fail)(NSString *) = ^(NSString *message) {
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = message; });
+        };
         if (!temporaryURL || error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not import the selected media"; });
+            fail([NSString stringWithFormat:@"Could not import media (%@)", error.localizedDescription ?: @"no file"]);
             return;
         }
 
-        NSString *directory = VCamMediaDirectory();
-        NSFileManager *fileManager = NSFileManager.defaultManager;
         NSError *directoryError = nil;
-        [fileManager createDirectoryAtPath:directory
-               withIntermediateDirectories:YES
-                                attributes:@{ NSFilePosixPermissions: @0777 }
-                                     error:&directoryError];
-        if (directoryError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not create shared media folder"; });
+        NSString *directory = VCamEnsureMediaDirectory(&directoryError);
+        if (!directory) {
+            fail([NSString stringWithFormat:@"Could not create media folder (%@)", directoryError.localizedDescription ?: @"permission"]);
             return;
         }
 
+        NSFileManager *fileManager = NSFileManager.defaultManager;
         NSString *extension = temporaryURL.pathExtension.lowercaseString;
-        if (extension.length == 0) extension = [typeIdentifier isEqualToString:VCamMovieTypeIdentifier] ? @"mov" : @"jpg";
+        if (extension.length == 0) extension = isVideo ? @"mov" : @"jpg";
         NSString *filename = [NSString stringWithFormat:@"media-%@.%@", [[NSUUID UUID] UUIDString], extension];
         NSString *destination = [directory stringByAppendingPathComponent:filename];
         NSError *copyError = nil;
+        // loadFileRepresentation temp URLs are deleted when this handler returns —
+        // copy synchronously before exiting.
+        if ([fileManager fileExistsAtPath:destination]) {
+            [fileManager removeItemAtPath:destination error:nil];
+        }
         [fileManager copyItemAtURL:temporaryURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
         if (copyError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not save selected media"; });
+            fail([NSString stringWithFormat:@"Could not save media (%@)", copyError.localizedDescription ?: @"copy failed"]);
             return;
         }
 
         chmod(directory.fileSystemRepresentation, 0777);
         chmod(destination.fileSystemRepresentation, 0666);
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:destination error:nil];
-        if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
+            [attributes[NSFileSize] unsignedLongLongValue] == 0) {
             [fileManager removeItemAtPath:destination error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"The selected media is not a regular file"; });
+            fail(@"Imported media file was empty");
             return;
         }
 
-        if ([typeIdentifier isEqualToString:VCamMovieTypeIdentifier]) {
+        if (isVideo) {
             NSString *optimizedFilename = [[filename stringByDeletingPathExtension] stringByAppendingString:@"-optimized.mp4"];
             NSString *optimizedPath = [directory stringByAppendingPathComponent:optimizedFilename];
             [self optimizeVideoAtPath:destination outputPath:optimizedPath filename:optimizedFilename];

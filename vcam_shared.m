@@ -29,23 +29,58 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.5";
+NSString * const VCamRuntimeVersion = @"0.3.6";
 
 // LordVCam / working RootHide virtual cams share state through jailbreak tmp,
 // not /var/mobile/Media. mediaserverd and SpringBoard often see different views
 // of the Media tree under RootHide, which made the menu show "hook not installed"
 // even when the daemon dylib was loaded (Darwin heartbeat still worked).
+static NSString *sResolvedSharedDirectory = nil;
+
+static BOOL VCamDirectoryIsWritable(NSString *directory) {
+    if (directory.length == 0) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0777 } error:&error]) {
+        return NO;
+    }
+    chmod(directory.fileSystemRepresentation, 0777);
+    NSString *probe = [directory stringByAppendingPathComponent:@".vcam-write-test"];
+    NSData *payload = [@"ok" dataUsingEncoding:NSUTF8StringEncoding];
+    if (![payload writeToFile:probe atomically:YES]) return NO;
+    [fm removeItemAtPath:probe error:nil];
+    return YES;
+}
+
 static NSString *VCamSharedDirectory(void) {
-    static NSString *directory = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
 #if VCAM_ROOTHIDE
-        directory = jbroot(@"/var/tmp/VCamStudio");
-#else
-        directory = @"/private/var/tmp/VCamStudio";
+        NSString *jb = jbroot(@"/var/tmp/VCamStudio");
+        if (jb.length) [candidates addObject:jb];
 #endif
+        [candidates addObject:@"/private/var/tmp/VCamStudio"];
+        [candidates addObject:@"/var/tmp/VCamStudio"];
+        // Last-resort path that SpringBoard can usually create even when jb tmp fails.
+        [candidates addObject:@"/var/mobile/Media/VCam"];
+
+        for (NSString *candidate in candidates) {
+            if (VCamDirectoryIsWritable(candidate)) {
+                sResolvedSharedDirectory = [candidate copy];
+                break;
+            }
+        }
+        if (!sResolvedSharedDirectory) {
+#if VCAM_ROOTHIDE
+            sResolvedSharedDirectory = jbroot(@"/var/tmp/VCamStudio") ?: @"/private/var/tmp/VCamStudio";
+#else
+            sResolvedSharedDirectory = @"/private/var/tmp/VCamStudio";
+#endif
+        }
+        NSLog(@"[VCam] shared IPC directory: %@", sResolvedSharedDirectory);
     });
-    return directory;
+    return sResolvedSharedDirectory;
 }
 
 static NSArray<NSString *> *VCamLegacySharedDirectories(void) {
@@ -319,19 +354,29 @@ id VCamCopySetting(NSString *key) {
     // Darwin first: RootHide can give SpringBoard and mediaserverd different
     // filesystem views, but notify state is process-shared.
     NSString *publishedValue = nil;
-    if (VCamReadPublishedStringSetting(key, &publishedValue)) {
-        id value = VCamDeserializeSettingValue(key, publishedValue);
-        if (value != nil) return value;
-        if ([key isEqualToString:VCamMediaPathKey]) return nil;
-    }
+    BOOL havePublished = VCamReadPublishedStringSetting(key, &publishedValue);
+    id publishedObject = havePublished ? VCamDeserializeSettingValue(key, publishedValue) : nil;
 
+    id diskValue = nil;
     for (NSString *path in VCamPreferencesSearchPaths()) {
         NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:path];
         if (![settings isKindOfClass:NSDictionary.class]) continue;
-        id diskValue = settings[key];
-        if (diskValue) return diskValue;
+        id value = settings[key];
+        if (value) {
+            diskValue = value;
+            break;
+        }
     }
-    return nil;
+
+    // Never let an empty Darwin MediaPath hide a valid on-disk selection.
+    if ([key isEqualToString:VCamMediaPathKey]) {
+        if ([publishedObject isKindOfClass:NSString.class] && [(NSString *)publishedObject length] > 0) return publishedObject;
+        if ([diskValue isKindOfClass:NSString.class] && [(NSString *)diskValue length] > 0) return diskValue;
+        return nil;
+    }
+
+    if (publishedObject != nil) return publishedObject;
+    return diskValue;
 }
 
 void VCamSetSetting(NSString *key, id value) {
@@ -543,4 +588,27 @@ void VCamResetRuntimeStatus(void) {
 NSString *VCamMediaDirectory(void) {
     // Same shared tmp root LordVCam-style virtual cams use under RootHide.
     return [VCamSharedDirectory() stringByAppendingPathComponent:@"Media"];
+}
+
+NSString *VCamEnsureMediaDirectory(NSError **error) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSString *primary = VCamMediaDirectory();
+    if (primary.length) [candidates addObject:primary];
+    [candidates addObject:@"/private/var/tmp/VCamStudio/Media"];
+    [candidates addObject:@"/var/tmp/VCamStudio/Media"];
+    [candidates addObject:@"/var/mobile/Media/VCam/Media"];
+
+    NSError *lastError = nil;
+    for (NSString *candidate in candidates) {
+        if (!VCamDirectoryIsWritable(candidate)) {
+            lastError = [NSError errorWithDomain:@"VCam" code:1 userInfo:@{
+                NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Not writable: %@", candidate]
+            }];
+            continue;
+        }
+        if (error) *error = nil;
+        return candidate;
+    }
+    if (error) *error = lastError;
+    return nil;
 }

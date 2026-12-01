@@ -286,6 +286,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *_chromaGreenButton;
     UIButton *_chromaBlueButton;
     UIVisualEffectView *_panelBlur;
+    UILabel *_injectionWarningLabel;
+    UILabel *_dragHandleLabel;
+    CGFloat _panelScale;
+    CGPoint _panelTranslation;
     UIButton *_backdrop;
     UIView *_panel;
     NSLayoutConstraint *_panelWidthConstraint;
@@ -406,11 +410,23 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [header addArrangedSubview:close];
     [stack addArrangedSubview:header];
 
+    _dragHandleLabel = VCamMakeLabel(@"⠿  Drag to move  ·  Pinch to resize", [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold], [UIColor colorWithWhite:1 alpha:0.70]);
+    _dragHandleLabel.textAlignment = NSTextAlignmentCenter;
+    _dragHandleLabel.userInteractionEnabled = YES;
+    [stack addArrangedSubview:_dragHandleLabel];
+
     _statusLabel = VCamMakeLabel(@"No replacement media selected", [UIFont systemFontOfSize:13], [UIColor colorWithWhite:1 alpha:0.72]);
     [stack addArrangedSubview:_statusLabel];
 
+    _injectionWarningLabel = VCamMakeLabel(@"", [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold], [UIColor colorWithRed:1 green:0.80 blue:0.35 alpha:1]);
+    _injectionWarningLabel.numberOfLines = 0;
+    _injectionWarningLabel.hidden = YES;
+    [stack addArrangedSubview:_injectionWarningLabel];
+
     UIButton *chooseButton = VCamMakeButton(@"Choose Photo / Video", [UIColor colorWithRed:0.20 green:0.42 blue:0.86 alpha:1], self, @selector(chooseMedia));
     [stack addArrangedSubview:chooseButton];
+    UIButton *resyncButton = VCamMakeButton(@"Force Sync to Camera", [UIColor colorWithRed:0.18 green:0.45 blue:0.55 alpha:1], self, @selector(forceSyncToCamera));
+    [stack addArrangedSubview:resyncButton];
 
     _toggleButton = VCamMakeButton(@"Enable Replacement", [UIColor colorWithRed:0.13 green:0.52 blue:0.32 alpha:1], self, @selector(toggleReplacement));
     [stack addArrangedSubview:_toggleButton];
@@ -598,6 +614,12 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [stack addArrangedSubview:footer];
 
     [self setupFloatingControl];
+    _panelScale = 1.0;
+    _panelTranslation = CGPointZero;
+    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenuPanel:)];
+    [_dragHandleLabel addGestureRecognizer:panelPan];
+    UIPinchGestureRecognizer *panelPinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinchMenuPanel:)];
+    [_panel addGestureRecognizer:panelPinch];
     [self refreshStatus];
 
     // Keep the SpringBoard scene portrait-only (so Home Screen rotation is
@@ -1108,7 +1130,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     }
 
     if (!mediaLoaded) {
-        [lines addObject:@"Action: enable tweak injection for SpringBoard and mediaserverd in Dopamine/RootHide, then run a Userspace Reboot."];
+        [lines addObject:@"CRITICAL: mediaserverd is NOT injected. Open RootHide → enable injection for mediaserverd (and SpringBoard) → Userspace Reboot."];
     } else if (![hookState isEqualToString:@"installed"]) {
         [lines addObject:@"Action: the camera hook is not installed. Check Hook detail."];
     } else if (!framesSeen) {
@@ -1148,6 +1170,29 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _toggleButton.backgroundColor = enabled ? [UIColor colorWithRed:0.66 green:0.25 blue:0.22 alpha:1]
                                             : [UIColor colorWithRed:0.13 green:0.52 blue:0.32 alpha:1];
     _diagnosticLabel.text = [self diagnosticText];
+
+    NSDictionary *runtime = VCamCopyRuntimeStatus();
+    BOOL mediaLoaded = [runtime[@"daemonLoaded"] boolValue];
+    NSString *hookState = [runtime[@"hookState"] isKindOfClass:NSString.class] ? runtime[@"hookState"] : @"unknown";
+    BOOL framesSeen = [runtime[@"cameraFramesSeen"] boolValue];
+    BOOL rendered = [runtime[@"replacementRendered"] boolValue];
+    if (!mediaLoaded) {
+        _injectionWarningLabel.hidden = NO;
+        _injectionWarningLabel.text = @"Camera daemon not connected. In RootHide enable injection for mediaserverd, then Userspace Reboot. Menu alone cannot replace the feed.";
+    } else if (![hookState isEqualToString:@"installed"]) {
+        _injectionWarningLabel.hidden = NO;
+        _injectionWarningLabel.text = @"Camera hook not installed yet. Open Camera, wait a few seconds, then Force Sync.";
+    } else if (enabled && [path isKindOfClass:NSString.class] && path.length > 0 && framesSeen && !rendered) {
+        _injectionWarningLabel.hidden = NO;
+        _injectionWarningLabel.text = @"Frames seen but not rendered. Tap Force Sync, or re-choose the media file.";
+    } else if (enabled && [path isKindOfClass:NSString.class] && path.length > 0 && !framesSeen) {
+        _injectionWarningLabel.hidden = NO;
+        _injectionWarningLabel.text = @"Hook is live — open Camera preview (Photo/Video mode) so frames start flowing.";
+    } else {
+        _injectionWarningLabel.hidden = YES;
+        _injectionWarningLabel.text = @"";
+    }
+
     [self updateControlVisibilityButton];
     [self updateVideoButton];
     [self updateTransformButtons];
@@ -1167,6 +1212,49 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _diagnosticLabel.text = [[self diagnosticText] stringByAppendingString:@"\n\nCopied to clipboard."];
 }
 
+- (void)applyMenuPanelTransform {
+    if (!_panel) return;
+    CGAffineTransform transform = CGAffineTransformMakeTranslation(_panelTranslation.x, _panelTranslation.y);
+    _panel.transform = CGAffineTransformScale(transform, _panelScale, _panelScale);
+}
+
+- (void)dragMenuPanel:(UIPanGestureRecognizer *)gesture {
+    static CGPoint startTranslation;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        startTranslation = _panelTranslation;
+    }
+    CGPoint delta = [gesture translationInView:self.view];
+    _panelTranslation = CGPointMake(startTranslation.x + delta.x, startTranslation.y + delta.y);
+    [self applyMenuPanelTransform];
+}
+
+- (void)pinchMenuPanel:(UIPinchGestureRecognizer *)gesture {
+    static CGFloat startScale;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        startScale = _panelScale;
+    }
+    _panelScale = MAX(0.55, MIN(1.45, startScale * gesture.scale));
+    [self applyMenuPanelTransform];
+}
+
+- (void)forceSyncToCamera {
+    NSString *path = VCamCopySetting(VCamMediaPathKey);
+    if (![path isKindOfClass:NSString.class] || path.length == 0) {
+        _statusLabel.text = @"Choose media before Force Sync";
+        return;
+    }
+    // Re-assert enabled + path on disk and Darwin so mediaserverd reloads.
+    VCamSetSetting(VCamMediaPathKey, path);
+    VCamSetSetting(VCamEnabledKey, @YES);
+    VCamRepublishAllSettings();
+    if ([[NSFileManager defaultManager] isReadableFileAtPath:path]) {
+        _statusLabel.text = [NSString stringWithFormat:@"Synced · %@", path.lastPathComponent];
+    } else {
+        _statusLabel.text = @"Media file missing — choose photo/video again";
+    }
+    [self refreshStatus];
+}
+
 - (void)setMenuVisible:(BOOL)visible {
     if (!self.isViewLoaded) return;
     sMenuVisible = visible;
@@ -1175,6 +1263,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _backdrop.hidden = !visible;
     _panel.hidden = !visible;
     if (visible) {
+        VCamRepublishAllSettings();
+        [self applyMenuPanelTransform];
         [self refreshStatus];
         if (!_diagnosticTimer) {
             _diagnosticTimer = [NSTimer scheduledTimerWithTimeInterval:1.0

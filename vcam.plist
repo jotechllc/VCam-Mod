@@ -8,6 +8,8 @@
     <array>
       <string>/usr/sbin/mediaserverd</string>
       <string>mediaserverd</string>
+      <string>cameracaptured</string>
+      <string>/usr/libexec/cameracaptured</string>
     </array>
   </dict>
 </dict>

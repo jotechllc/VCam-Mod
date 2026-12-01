@@ -25,7 +25,7 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.1";
+NSString * const VCamRuntimeVersion = @"0.3.2";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -40,7 +40,8 @@ static NSString *VCamPreferencesFilePath(void) {
 // mediaserverd. Do not report cameracaptured as a required daemon on OS
 // versions where it is not part of the camera delivery path.
 static NSArray<NSString *> *VCamCameraDaemonNames(void) {
-    return @[@"mediaserverd"];
+    // cameracaptured exists on some iOS 17 builds; heartbeat reports whichever is alive.
+    return @[@"mediaserverd", @"cameracaptured"];
 }
 
 static NSString *VCamCurrentDaemonName(void) {
@@ -52,7 +53,8 @@ static NSString *VCamCurrentDaemonName(void) {
 }
 
 static NSString *VCamRuntimeStatusDirectory(void) {
-    return @"/tmp/VCamStatus";
+    // Keep diagnostics on the shared mobile Media tree for RootHide.
+    return @"/var/mobile/Media/VCam/Status";
 }
 
 static NSString *VCamRuntimeStatusFilePathForProcess(NSString *processName) {
@@ -128,10 +130,9 @@ static BOOL VCamReadPublishedStringSetting(NSString *key, NSString **valueOut) {
 
     uint64_t encodedLength = 0;
     if (notify_get_state(lengthToken, &encodedLength) != NOTIFY_STATUS_OK || encodedLength == 0) return NO;
-    if (encodedLength == UINT64_MAX) {
-        if (valueOut) *valueOut = @"";
-        return YES;
-    }
+    // UINT64_MAX is the in-progress publish marker. Treat it as not ready so
+    // readers never temporarily observe Enabled=NO / empty MediaPath.
+    if (encodedLength == UINT64_MAX) return NO;
     if (encodedLength > 4097) return NO;
 
     NSUInteger byteLength = (NSUInteger)(encodedLength - 1);
@@ -246,9 +247,9 @@ static BOOL VCamEnsurePreferencesDirectory(void) {
     NSError *error = nil;
     BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:directory
                                          withIntermediateDirectories:YES
-                                                          attributes:@{ NSFilePosixPermissions: @0755 }
+                                                          attributes:@{ NSFilePosixPermissions: @0777 }
                                                                error:&error];
-    if (ok) chmod(directory.fileSystemRepresentation, 0755);
+    if (ok) chmod(directory.fileSystemRepresentation, 0777);
     if (!ok) NSLog(@"[VCam] cannot create preferences directory %@: %@", directory, error);
     return ok;
 }
@@ -256,17 +257,19 @@ static BOOL VCamEnsurePreferencesDirectory(void) {
 id VCamCopySetting(NSString *key) {
     if (key.length == 0) return nil;
 
+    // Prefer the shared on-disk plist. RootHide can isolate Darwin notify state
+    // or /tmp, but /var/mobile/Media/VCam is visible to SpringBoard + mediaserverd.
+    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:VCamPreferencesFilePath()];
+    if ([settings isKindOfClass:NSDictionary.class]) {
+        id diskValue = settings[key];
+        if (diskValue) return diskValue;
+    }
+
     NSString *publishedValue = nil;
     if (VCamReadPublishedStringSetting(key, &publishedValue)) {
         return VCamDeserializeSettingValue(key, publishedValue);
     }
-
-    // Migration path for values written by earlier releases. The first process
-    // that can still see the legacy plist republishes each value to Darwin notify.
-    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:VCamPreferencesFilePath()];
-    id value = settings[key];
-    if (value) VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
-    return value;
+    return nil;
 }
 
 void VCamSetSetting(NSString *key, id value) {
@@ -279,14 +282,23 @@ void VCamSetSetting(NSString *key, id value) {
         else [settings removeObjectForKey:key];
         if (VCamEnsurePreferencesDirectory()) {
             BOOL didWrite = [settings writeToFile:path atomically:YES];
-            if (didWrite) chmod(path.fileSystemRepresentation, 0644);
+            if (didWrite) chmod(path.fileSystemRepresentation, 0666);
             else NSLog(@"[VCam] failed to write shared settings %@", path);
         }
     }
 
-    // Publish settings independently of the media file path on disk.
-    // SpringBoard and mediaserverd consume the same Darwin notify state.
+    // Also publish over Darwin notify for clients that can see it.
     VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+}
+
+void VCamRepublishAllSettings(void) {
+    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:VCamPreferencesFilePath()];
+    if (![settings isKindOfClass:NSDictionary.class]) return;
+    [settings enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
+        (void)stop;
+        if (![key isKindOfClass:NSString.class]) return;
+        VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+    }];
 }
 
 NSDictionary *VCamCopyRuntimeStatus(void) {
@@ -312,13 +324,33 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
         daemonStatuses[processName] = [status copy];
 
         NSDate *loadedAt = [status[@"daemonLoadedAt"] isKindOfClass:[NSDate class]] ? status[@"daemonLoadedAt"] : nil;
-        if (!newestStatus || (loadedAt && (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending))) {
+        BOOL preferThis = NO;
+        if (!newestStatus) {
+            preferThis = YES;
+        } else if (heartbeatCurrent && ![newestStatus[@"daemonLoaded"] boolValue]) {
+            preferThis = YES;
+        } else if (heartbeatCurrent && loadedAt && (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending)) {
+            preferThis = YES;
+        } else if (!heartbeatCurrent && loadedAt && ![newestStatus[@"daemonLoaded"] boolValue] &&
+                   (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending)) {
+            preferThis = YES;
+        }
+        if (preferThis) {
             newestStatus = status;
             newestDate = loadedAt;
         }
     }
 
     NSMutableDictionary *combined = [newestStatus mutableCopy] ?: [NSMutableDictionary dictionary];
+    // OR heartbeat across camera daemons so UI does not miss an alive mediaserverd.
+    BOOL anyAlive = NO;
+    for (NSDictionary *status in daemonStatuses.allValues) {
+        if ([status[@"daemonLoaded"] boolValue]) {
+            anyAlive = YES;
+            break;
+        }
+    }
+    combined[@"daemonLoaded"] = @(anyAlive);
     combined[@"daemonStatuses"] = [daemonStatuses copy];
     return [combined copy];
 }

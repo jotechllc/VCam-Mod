@@ -371,10 +371,14 @@ void loadReplacementMedia(void) {
     @synchronized (sLock) {
         sLastCameraFrameAt = CACurrentMediaTime();
         sRefreshTicks++;
-        // Transform controls (joystick/zoom) must refresh every frame for smooth motion.
-        // Heavier media-path work still only runs every 10th callback below.
-        BOOL heavyRefresh = !sHasReadSettings || (sRefreshTicks % 10) == 0;
+        // Transform + enable/path must refresh every frame so RootHide disk
+        // settings and joystick motion apply immediately.
+        BOOL heavyRefresh = !sHasReadSettings || (sRefreshTicks % 5) == 0;
         sHasReadSettings = YES;
+
+        id enabledValue = VCamCopySetting(VCamEnabledKey);
+        if (enabledValue) sEnabled = [enabledValue boolValue];
+        VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
 
         sOffsetX = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetXKey), 0.0)));
         sOffsetY = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetYKey), 0.0)));
@@ -417,7 +421,7 @@ void loadReplacementMedia(void) {
         NSString *observedPath = [pathValue isKindOfClass:[NSString class]] ? [(NSString *)pathValue copy] : nil;
         NSString *observedType = VCamCopySetting(VCamMediaTypeKey);
         VCamSetRuntimeStatus(@"mediaSelectionReceived", @(observedPath.length > 0));
-        VCamSetRuntimeStatus(@"mediaSelectionTransport", @"Darwin Notify");
+        VCamSetRuntimeStatus(@"mediaSelectionTransport", @"Shared Plist");
         VCamSetRuntimeStatus(@"mediaSelectionFilename", observedPath.lastPathComponent ?: @"");
         VCamSetRuntimeStatus(@"mediaSelectionType", observedType ?: @"unknown");
 

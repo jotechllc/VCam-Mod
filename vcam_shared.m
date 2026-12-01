@@ -25,7 +25,7 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.2";
+NSString * const VCamRuntimeVersion = @"0.3.3";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.

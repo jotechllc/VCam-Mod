@@ -402,14 +402,13 @@ void loadReplacementMedia(void) {
 
         if (!heavyRefresh) return;
 
-        id enabledValue = VCamCopySetting(VCamEnabledKey);
+        // Reuse the Enabled value already read above — do not redeclare enabledValue
+        // (that caused a compile error / blocked the 0.3.2 RootHide build).
         if (enabledValue) {
-            sEnabled = [enabledValue boolValue];
             VCamSetRuntimeStatus(@"enabledSettingRead", @"confirmed");
         } else {
-            // notify_get_state can briefly fail while SpringBoard is publishing
-            // the value. A transient miss must not restore the live camera feed.
-            // Preserve the last confirmed Enabled value instead of defaulting OFF.
+            // notify_get_state / plist can briefly miss while SpringBoard is publishing.
+            // A transient miss must not restore the live camera feed.
             VCamSetRuntimeStatus(@"enabledSettingRead", @"transient-miss-kept-last-value");
         }
         VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
@@ -696,7 +695,20 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
                       imageByCroppingToRect:targetRect];
     }
     CIImage *finalImage = [[source imageByCompositingOverImage:background] imageByCroppingToRect:targetRect];
-    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];
+    // Prefer unlocked CI render; if the surface rejects it, lock for CPU write and retry.
+    @try {
+        [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];
+    } @catch (__unused NSException *exception) {
+        CVReturn lockStatus = CVPixelBufferLockBaseAddress(targetBuffer, 0);
+        if (lockStatus == kCVReturnSuccess) {
+            [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];
+            CVPixelBufferUnlockBaseAddress(targetBuffer, 0);
+        } else {
+            VCamSetRuntimeStatus(@"renderError", [NSString stringWithFormat:@"CVPixelBuffer lock failed (%d)", (int)lockStatus]);
+            if (videoBuffer) CVPixelBufferRelease(videoBuffer);
+            return;
+        }
+    }
 
     if (videoBuffer) CVPixelBufferRelease(videoBuffer);
 

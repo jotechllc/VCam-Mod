@@ -106,18 +106,81 @@ static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, id outp
 %hook BWNodeOutput
 
 - (void)emitSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName("mediaType"));
-    if (mediaType != 'vide') {
-        %orig(sampleBuffer);
-        return;
+    // Prefer pixel-buffer presence over mediaType fourcc. Some iOS 17 preview
+    // paths report unexpected mediaType values; audio/metadata buffers have no
+    // image buffer and are skipped inside VCamReplaceVideoSampleBuffer.
+    if (sampleBuffer && CMSampleBufferGetImageBuffer(sampleBuffer)) {
+        VCamReplaceVideoSampleBuffer(sampleBuffer, self, @"BWNodeOutput.emitSampleBuffer");
     }
-
-    VCamReplaceVideoSampleBuffer(sampleBuffer, self, @"BWNodeOutput.emitSampleBuffer");
     %orig(sampleBuffer);
 }
 
 %end
 %end
+
+// Subclasses that override emitSampleBuffer: bypass the BWNodeOutput Logos hook.
+// Swizzle those class-local IMPs so live preview still gets replaced on iOS 17.
+static NSUInteger sVCamSubclassHooks = 0;
+
+static void VCamSwizzleEmitSampleBuffer(Class cls) {
+    if (!cls) return;
+    SEL selector = sel_registerName("emitSampleBuffer:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return;
+
+    Class superCls = class_getSuperclass(cls);
+    Method superMethod = superCls ? class_getInstanceMethod(superCls, selector) : NULL;
+    IMP existing = method_getImplementation(method);
+    if (superMethod && method_getImplementation(superMethod) == existing) {
+        // Inherited from an ancestor we already hook — nothing to do.
+        return;
+    }
+
+    const char *typeEncoding = method_getTypeEncoding(method);
+    IMP originalIMP = existing;
+    IMP replacementIMP = imp_implementationWithBlock(^void(id self, CMSampleBufferRef sampleBuffer) {
+        if (sampleBuffer && CMSampleBufferGetImageBuffer(sampleBuffer)) {
+            NSString *label = [NSString stringWithFormat:@"%@.emitSampleBuffer", NSStringFromClass(cls)];
+            VCamReplaceVideoSampleBuffer(sampleBuffer, self, label);
+        }
+        ((void (*)(id, SEL, CMSampleBufferRef))originalIMP)(self, selector, sampleBuffer);
+    });
+    if (!class_addMethod(cls, selector, replacementIMP, typeEncoding)) {
+        method_setImplementation(method, replacementIMP);
+    }
+    sVCamSubclassHooks++;
+}
+
+static void VCamHookBWNodeOutputSubclasses(void) {
+    Class root = objc_getClass("BWNodeOutput");
+    if (!root) return;
+
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if (!classes) return;
+
+    for (unsigned int index = 0; index < classCount; index++) {
+        Class candidate = classes[index];
+        Class cursor = candidate;
+        BOOL isSubclass = NO;
+        while (cursor) {
+            if (cursor == root) {
+                isSubclass = (candidate != root);
+                break;
+            }
+            cursor = class_getSuperclass(cursor);
+        }
+        if (!isSubclass) continue;
+        // Only touch classes that declare their own emitSampleBuffer:.
+        Method own = class_getInstanceMethod(candidate, sel_registerName("emitSampleBuffer:"));
+        Method parent = class_getInstanceMethod(class_getSuperclass(candidate), sel_registerName("emitSampleBuffer:"));
+        if (!own) continue;
+        if (parent && method_getImplementation(own) == method_getImplementation(parent)) continue;
+        VCamSwizzleEmitSampleBuffer(candidate);
+    }
+    free(classes);
+    VCamSetRuntimeStatus(@"subclassHookCount", @(sVCamSubclassHooks));
+}
 
 %group VCamStillScalerHooks
 
@@ -218,11 +281,14 @@ static void VCamTryInstallCaptureHook(void) {
 
     if (outputClass && outputMethod) {
         %init(VCamCaptureHooks);
+        VCamHookBWNodeOutputSubclasses();
         sVCamHookInstalled = YES;
         VCamSetRuntimeStatus(@"hookState", @"installed");
         VCamSetRuntimeStatus(@"hookInstalledAt", [NSDate date]);
         VCamSetRuntimeStatus(@"hookAttempts", @(sVCamHookAttempts));
-        NSLog(@"[VCam] installed BWNodeOutput emitSampleBuffer: hook from CMCapture");
+        VCamSetRuntimeStatus(@"subclassHookCount", @(sVCamSubclassHooks));
+        NSLog(@"[VCam] installed BWNodeOutput emitSampleBuffer: hook (+%lu subclasses) from CMCapture",
+              (unsigned long)sVCamSubclassHooks);
         VCamTryInstallStillImageHooks();
         return;
     }

@@ -1,6 +1,6 @@
 Package: com.projectdiy.vcamstudio
 Name: VCam Studio
-Version: 0.3.2
+Version: 0.3.3
 Architecture: iphoneos-arm
 Description: Virtual camera replacement with floating media and framing controls.
 Maintainer: Project DIY

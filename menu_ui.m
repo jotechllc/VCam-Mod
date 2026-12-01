@@ -8,7 +8,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-@interface VCamMenuViewController : UIViewController <PHPickerViewControllerDelegate>
+@interface VCamMenuViewController : UIViewController <PHPickerViewControllerDelegate, UIGestureRecognizerDelegate>
 - (void)setMenuVisible:(BOOL)visible;
 @end
 
@@ -288,8 +288,11 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIVisualEffectView *_panelBlur;
     UILabel *_injectionWarningLabel;
     UILabel *_dragHandleLabel;
+    UIView *_dragChrome;
+    UIScrollView *_menuScrollView;
     CGFloat _panelScale;
     CGPoint _panelTranslation;
+    CGFloat _panelOrientationAngle;
     UIButton *_backdrop;
     UIView *_panel;
     NSLayoutConstraint *_panelWidthConstraint;
@@ -367,31 +370,15 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         _panelHeightConstraint
     ]];
 
-    UIScrollView *scrollView = [[UIScrollView alloc] init];
-    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
-    scrollView.alwaysBounceVertical = YES;
-    [blur.contentView addSubview:scrollView];
-    [NSLayoutConstraint activateConstraints:@[
-        [scrollView.leadingAnchor constraintEqualToAnchor:blur.contentView.leadingAnchor],
-        [scrollView.trailingAnchor constraintEqualToAnchor:blur.contentView.trailingAnchor],
-        [scrollView.topAnchor constraintEqualToAnchor:blur.contentView.topAnchor],
-        [scrollView.bottomAnchor constraintEqualToAnchor:blur.contentView.bottomAnchor]
-    ]];
-
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [scrollView addSubview:stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16],
-        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:16],
-        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-16],
-        [stack.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor constant:-32]
-    ]];
+    // Fixed drag chrome outside the scroll view so dragging never fights scrolling.
+    UIView *dragChrome = [[UIView alloc] init];
+    dragChrome.translatesAutoresizingMaskIntoConstraints = NO;
+    dragChrome.backgroundColor = [UIColor colorWithWhite:1 alpha:0.04];
+    _dragChrome = dragChrome;
+    [blur.contentView addSubview:dragChrome];
 
     UIStackView *header = [[UIStackView alloc] init];
+    header.translatesAutoresizingMaskIntoConstraints = NO;
     header.axis = UILayoutConstraintAxisHorizontal;
     header.alignment = UIStackViewAlignmentCenter;
     header.spacing = 8;
@@ -408,12 +395,52 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *close = VCamMakeButton(@"✕", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(closeMenu));
     [close.widthAnchor constraintEqualToConstant:42].active = YES;
     [header addArrangedSubview:close];
-    [stack addArrangedSubview:header];
+    [dragChrome addSubview:header];
 
-    _dragHandleLabel = VCamMakeLabel(@"⠿  Drag to move  ·  Pinch to resize", [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold], [UIColor colorWithWhite:1 alpha:0.70]);
+    _dragHandleLabel = VCamMakeLabel(@"⠿  Drag anywhere here  ·  Pinch panel to resize", [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold], [UIColor colorWithWhite:1 alpha:0.70]);
+    _dragHandleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _dragHandleLabel.textAlignment = NSTextAlignmentCenter;
     _dragHandleLabel.userInteractionEnabled = YES;
-    [stack addArrangedSubview:_dragHandleLabel];
+    [dragChrome addSubview:_dragHandleLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [dragChrome.leadingAnchor constraintEqualToAnchor:blur.contentView.leadingAnchor],
+        [dragChrome.trailingAnchor constraintEqualToAnchor:blur.contentView.trailingAnchor],
+        [dragChrome.topAnchor constraintEqualToAnchor:blur.contentView.topAnchor],
+        [header.leadingAnchor constraintEqualToAnchor:dragChrome.leadingAnchor constant:16],
+        [header.trailingAnchor constraintEqualToAnchor:dragChrome.trailingAnchor constant:-16],
+        [header.topAnchor constraintEqualToAnchor:dragChrome.topAnchor constant:14],
+        [_dragHandleLabel.leadingAnchor constraintEqualToAnchor:dragChrome.leadingAnchor constant:16],
+        [_dragHandleLabel.trailingAnchor constraintEqualToAnchor:dragChrome.trailingAnchor constant:-16],
+        [_dragHandleLabel.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:10],
+        [_dragHandleLabel.bottomAnchor constraintEqualToAnchor:dragChrome.bottomAnchor constant:-10]
+    ]];
+
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    scrollView.alwaysBounceVertical = YES;
+    scrollView.delaysContentTouches = NO;
+    _menuScrollView = scrollView;
+    [blur.contentView addSubview:scrollView];
+    [NSLayoutConstraint activateConstraints:@[
+        [scrollView.leadingAnchor constraintEqualToAnchor:blur.contentView.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:blur.contentView.trailingAnchor],
+        [scrollView.topAnchor constraintEqualToAnchor:dragChrome.bottomAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:blur.contentView.bottomAnchor]
+    ]];
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scrollView addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16],
+        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:12],
+        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-16],
+        [stack.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor constant:-32]
+    ]];
 
     _statusLabel = VCamMakeLabel(@"No replacement media selected", [UIFont systemFontOfSize:13], [UIColor colorWithWhite:1 alpha:0.72]);
     [stack addArrangedSubview:_statusLabel];
@@ -616,9 +643,20 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self setupFloatingControl];
     _panelScale = 1.0;
     _panelTranslation = CGPointZero;
+    _panelOrientationAngle = 0.0;
+
+    UIPanGestureRecognizer *chromePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenuPanel:)];
+    chromePan.maximumNumberOfTouches = 1;
+    chromePan.delegate = self;
+    [_dragChrome addGestureRecognizer:chromePan];
+
     UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragMenuPanel:)];
-    [_dragHandleLabel addGestureRecognizer:panelPan];
+    panelPan.maximumNumberOfTouches = 1;
+    panelPan.delegate = self;
+    [_panel addGestureRecognizer:panelPan];
+
     UIPinchGestureRecognizer *panelPinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinchMenuPanel:)];
+    panelPinch.delegate = self;
     [_panel addGestureRecognizer:panelPinch];
     [self refreshStatus];
 
@@ -1048,14 +1086,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         // transformed bounds inside the portrait SpringBoard scene.
         _panelWidthConstraint.constant = MIN(longEdge - 72.0, 470.0);
         _panelHeightConstraint.constant = MIN(shortEdge - 32.0, 350.0);
-        CGFloat angle = (orientation == UIDeviceOrientationLandscapeLeft) ? (CGFloat)-M_PI_2 : (CGFloat)M_PI_2;
-        _panel.transform = CGAffineTransformMakeRotation(angle);
+        _panelOrientationAngle = (orientation == UIDeviceOrientationLandscapeLeft) ? (CGFloat)-M_PI_2 : (CGFloat)M_PI_2;
     } else {
         _panelWidthConstraint.constant = MIN(shortEdge - 32.0, 350.0);
         _panelHeightConstraint.constant = MIN(longEdge - 72.0, 470.0);
-        _panel.transform = CGAffineTransformIdentity;
+        _panelOrientationAngle = 0.0;
     }
 
+    [self applyMenuPanelTransform];
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
 }
@@ -1214,17 +1252,27 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)applyMenuPanelTransform {
     if (!_panel) return;
+    // Translate in screen space, then scale, then apply device-orientation rotation.
     CGAffineTransform transform = CGAffineTransformMakeTranslation(_panelTranslation.x, _panelTranslation.y);
-    _panel.transform = CGAffineTransformScale(transform, _panelScale, _panelScale);
+    transform = CGAffineTransformScale(transform, _panelScale, _panelScale);
+    if (fabs(_panelOrientationAngle) > 0.0001) {
+        transform = CGAffineTransformRotate(transform, _panelOrientationAngle);
+    }
+    _panel.transform = transform;
 }
 
 - (void)dragMenuPanel:(UIPanGestureRecognizer *)gesture {
     static CGPoint startTranslation;
     if (gesture.state == UIGestureRecognizerStateBegan) {
         startTranslation = _panelTranslation;
+        [self.view bringSubviewToFront:_panel];
     }
     CGPoint delta = [gesture translationInView:self.view];
-    _panelTranslation = CGPointMake(startTranslation.x + delta.x, startTranslation.y + delta.y);
+    CGFloat maxX = CGRectGetWidth(self.view.bounds) * 0.45;
+    CGFloat maxY = CGRectGetHeight(self.view.bounds) * 0.45;
+    CGFloat nextX = startTranslation.x + delta.x;
+    CGFloat nextY = startTranslation.y + delta.y;
+    _panelTranslation = CGPointMake(MAX(-maxX, MIN(maxX, nextX)), MAX(-maxY, MIN(maxY, nextY)));
     [self applyMenuPanelTransform];
 }
 
@@ -1233,8 +1281,33 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         startScale = _panelScale;
     }
-    _panelScale = MAX(0.55, MIN(1.45, startScale * gesture.scale));
+    _panelScale = MAX(0.45, MIN(1.60, startScale * gesture.scale));
     [self applyMenuPanelTransform];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // Allow pinch + pan together; keep scroll-view pans exclusive when touching controls.
+    BOOL isPanelPan = [gestureRecognizer isKindOfClass:UIPanGestureRecognizer.class] || [otherGestureRecognizer isKindOfClass:UIPanGestureRecognizer.class];
+    BOOL isPanelPinch = [gestureRecognizer isKindOfClass:UIPinchGestureRecognizer.class] || [otherGestureRecognizer isKindOfClass:UIPinchGestureRecognizer.class];
+    if (isPanelPan && isPanelPinch) return YES;
+    return NO;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    UIView *view = touch.view;
+    if ([gestureRecognizer isKindOfClass:UIPinchGestureRecognizer.class]) return YES;
+    if (gestureRecognizer.view == _dragChrome || view == _dragHandleLabel || [view isDescendantOfView:_dragChrome]) {
+        // Never steal the close button.
+        if ([view isKindOfClass:UIControl.class]) return NO;
+        return YES;
+    }
+    // Panel-wide pan: ignore buttons/sliders/scroll content controls so taps still work.
+    while (view && view != _panel) {
+        if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:UISlider.class]) return NO;
+        if (view == _menuScrollView) return NO;
+        view = view.superview;
+    }
+    return YES;
 }
 
 - (void)forceSyncToCamera {
@@ -1330,6 +1403,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!VCamCopySetting(VCamChromaSimilarityKey)) VCamSetSetting(VCamChromaSimilarityKey, @0.28);
     if (!VCamCopySetting(VCamChromaSmoothnessKey)) VCamSetSetting(VCamChromaSmoothnessKey, @0.08);
     if (!VCamCopySetting(VCamControlOpacityKey)) VCamSetSetting(VCamControlOpacityKey, @1.0);
+
+    // Force mediaserverd to re-read every setting immediately after import.
+    VCamRepublishAllSettings();
 
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_statusLabel.text = [mediaType isEqualToString:@"video"]

@@ -62,19 +62,56 @@ static NSUInteger sLoadFailureCount = 0;
 static CFTimeInterval sLastCameraFrameAt = 0.0;
 static BOOL sVideoPlaybackPausedByUser = NO;
 static BOOL sVideoPausedForCameraIdle = NO;
+static BOOL sLoopVideo = YES;
+static BOOL sVideoPausedSetting = NO;
+static CIImage *sCachedBaseImage = nil;          // decoded still / prepared source
+static CIImage *sCachedComposedImage = nil;      // fully transformed still frame
+static uint64_t sCachedComposeKey = 0;
+static size_t sCachedComposeWidth = 0;
+static size_t sCachedComposeHeight = 0;
+static BOOL sStatusDirty = YES;
+static NSUInteger sSettingsEpoch = 0;
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
         sLock = [[NSObject alloc] init];
+        // Keep intermediates so repeated still-frame renders stay cheap.
         sRenderContext = [CIContext contextWithOptions:@{
             kCIContextUseSoftwareRenderer: @NO,
-            kCIContextCacheIntermediates: @NO
+            kCIContextCacheIntermediates: @YES,
+            kCIContextPriorityRequestLow: @NO
         }];
         sRenderColorSpace = CGColorSpaceCreateDeviceRGB();
         dispatch_queue_attr_t videoQueueAttributes = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         sVideoFrameQueue = dispatch_queue_create("com.tinysweet.vcam.video-frame-pump", videoQueueAttributes);
     });
+}
+
+static uint64_t VCamComposeKey(size_t width, size_t height) {
+    // Pack transform + effects into a cheap invalidation key.
+    uint64_t key = 0;
+    key ^= (uint64_t)width;
+    key ^= ((uint64_t)height << 16);
+    key ^= ((uint64_t)(sOffsetX * 1000.0) & 0xFFFF) << 32;
+    key ^= ((uint64_t)(sOffsetY * 1000.0) & 0xFFFF) << 48;
+    key ^= ((uint64_t)(sZoom * 100.0) & 0xFFFF);
+    key ^= ((uint64_t)(sRotation & 0x3FF) << 20);
+    key ^= (sMirrored ? 1ULL : 0ULL) << 30;
+    key ^= (sFillMode ? 1ULL : 0ULL) << 31;
+    key ^= ((uint64_t)(sBrightness * 1000.0) & 0x3FF) << 40;
+    key ^= ((uint64_t)(sContrast * 100.0) & 0x3FF) << 50;
+    key ^= (sChromaEnabled ? 1ULL : 0ULL) << 60;
+    key ^= sSettingsEpoch;
+    return key;
+}
+
+static void VCamInvalidateComposeCacheLocked(void) {
+    sCachedComposedImage = nil;
+    sCachedComposeKey = 0;
+    sCachedComposeWidth = 0;
+    sCachedComposeHeight = 0;
+    sSettingsEpoch++;
 }
 
 static CGFloat VCamNumber(id value, CGFloat fallback) {
@@ -120,7 +157,9 @@ static BOOL VCamOpenAssetReaderLocked(NSError **errorOut) {
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
     AVAssetReaderTrackOutput *output = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
-    output.alwaysCopiesSampleData = NO;
+    // YES: pixel buffers remain valid after the sample is released. NO caused
+    // blank/frozen video frames inside mediaserverd.
+    output.alwaysCopiesSampleData = YES;
     if (![reader canAddOutput:output]) {
         if (errorOut) *errorOut = [NSError errorWithDomain:@"VCam" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Cannot attach video track output"}];
         return NO;
@@ -141,7 +180,7 @@ static BOOL VCamOpenAssetReaderLocked(NSError **errorOut) {
 // there because no display layer is attached in the camera daemon.
 static void VCamStartVideoFramePumpLocked(void) {
     if (sVideoFrameTimer || !sVideoAsset || !sEnabled) return;
-    if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) return;
+    if (sVideoPausedSetting) return;
 
     NSError *readerError = nil;
     if (!sAssetReader && !VCamOpenAssetReaderLocked(&readerError)) {
@@ -154,50 +193,79 @@ static void VCamStartVideoFramePumpLocked(void) {
     if (!timer) return;
     sVideoFrameTimer = timer;
     VCamSetRuntimeStatus(@"videoFramePump", @"starting");
+    // 24 FPS pump keeps mediaserverd cooler while still looking smooth on preview.
     dispatch_source_set_timer(timer,
                               dispatch_time(DISPATCH_TIME_NOW, 0),
-                              NSEC_PER_SEC / 30,
-                              2 * NSEC_PER_MSEC);
+                              NSEC_PER_SEC / 24,
+                              5 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
-            @synchronized (sLock) {
-                if (sCurrentMode != VCamModeVideo || !sEnabled || !sVideoAsset) return;
-                if (sLastCameraFrameAt > 0.0 && CACurrentMediaTime() - sLastCameraFrameAt > 2.0) {
-                    sVideoPausedForCameraIdle = YES;
-                    sHasLoggedFirstVideoFrame = NO;
-                    VCamStopVideoFramePumpLocked();
-                    VCamSetRuntimeStatus(@"videoFramePump", @"paused-camera-idle");
-                    return;
-                }
-                if (sVideoPlaybackPausedByUser) return;
+            AVAssetReaderTrackOutput *output = nil;
+            BOOL shouldStopIdle = NO;
+            BOOL shouldRestartLoop = NO;
+            BOOL readerFailed = NO;
+            BOOL readerFinished = NO;
+            NSString *readerFailMessage = nil;
 
-                if (!sAssetReader || sAssetReader.status != AVAssetReaderStatusReading) {
-                    BOOL shouldLoop = !VCamCopySetting(VCamLoopVideoKey) || [VCamCopySetting(VCamLoopVideoKey) boolValue];
-                    if (sAssetReader.status == AVAssetReaderStatusCompleted && shouldLoop) {
-                        NSError *restartError = nil;
-                        if (!VCamOpenAssetReaderLocked(&restartError)) {
-                            VCamSetRuntimeStatus(@"videoFramePump", @"loop-restart-failed");
-                            VCamSetRuntimeStatus(@"videoPlayerError", restartError.localizedDescription ?: @"Loop restart failed");
-                            return;
-                        }
+            @synchronized (sLock) {
+                if (sCurrentMode != VCamModeVideo || !sEnabled || !sVideoAsset || sVideoPlaybackPausedByUser) return;
+                if (sLastCameraFrameAt > 0.0 && CACurrentMediaTime() - sLastCameraFrameAt > 2.5) {
+                    shouldStopIdle = YES;
+                } else if (!sAssetReader || sAssetReader.status != AVAssetReaderStatusReading) {
+                    if (sAssetReader.status == AVAssetReaderStatusCompleted && sLoopVideo) {
+                        shouldRestartLoop = YES;
                     } else if (sAssetReader.status == AVAssetReaderStatusCompleted) {
-                        VCamSetRuntimeStatus(@"videoFramePump", @"finished");
-                        return;
+                        readerFinished = YES;
                     } else if (sAssetReader.status == AVAssetReaderStatusFailed) {
-                        VCamSetRuntimeStatus(@"videoFramePump", @"reader-failed");
-                        VCamSetRuntimeStatus(@"videoPlayerError", sAssetReader.error.localizedDescription ?: @"AVAssetReader failed");
-                        VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
-                        return;
+                        readerFailed = YES;
+                        readerFailMessage = sAssetReader.error.localizedDescription ?: @"AVAssetReader failed";
                     } else {
                         return;
                     }
+                } else {
+                    output = sAssetReaderOutput;
                 }
+            }
 
-                CMSampleBufferRef sample = [sAssetReaderOutput copyNextSampleBuffer];
-                if (!sample) return;
-                CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sample);
-                if (imageBuffer) {
-                    CVPixelBufferRetain(imageBuffer);
+            if (shouldStopIdle) {
+                @synchronized (sLock) {
+                    sVideoPausedForCameraIdle = YES;
+                    sHasLoggedFirstVideoFrame = NO;
+                    VCamStopVideoFramePumpLocked();
+                }
+                VCamSetRuntimeStatus(@"videoFramePump", @"paused-camera-idle");
+                return;
+            }
+            if (readerFinished) {
+                VCamSetRuntimeStatus(@"videoFramePump", @"finished");
+                return;
+            }
+            if (readerFailed) {
+                VCamSetRuntimeStatus(@"videoFramePump", @"reader-failed");
+                VCamSetRuntimeStatus(@"videoPlayerError", readerFailMessage);
+                VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
+                return;
+            }
+            if (shouldRestartLoop) {
+                @synchronized (sLock) {
+                    NSError *restartError = nil;
+                    if (!VCamOpenAssetReaderLocked(&restartError)) {
+                        VCamSetRuntimeStatus(@"videoFramePump", @"loop-restart-failed");
+                        VCamSetRuntimeStatus(@"videoPlayerError", restartError.localizedDescription ?: @"Loop restart failed");
+                        return;
+                    }
+                    output = sAssetReaderOutput;
+                }
+            }
+            if (!output) return;
+
+            // Decode outside the render lock so preview frames are not stalled.
+            CMSampleBufferRef sample = [output copyNextSampleBuffer];
+            if (!sample) return;
+            CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sample);
+            if (imageBuffer) {
+                CVPixelBufferRetain(imageBuffer);
+                @synchronized (sLock) {
                     CVPixelBufferRef previous = sCurrentVideoBuffer;
                     sCurrentVideoBuffer = imageBuffer;
                     if (previous) CVPixelBufferRelease(previous);
@@ -211,8 +279,8 @@ static void VCamStartVideoFramePumpLocked(void) {
                         VCamSetRuntimeStatus(@"videoPlayerError", nil);
                     }
                 }
-                CFRelease(sample);
             }
+            CFRelease(sample);
         }
     });
     dispatch_resume(timer);
@@ -235,6 +303,7 @@ static void VCamStopVideoPlaybackLocked(void) {
     sHasLoggedFirstVideoFrame = NO;
     sVideoPlaybackPausedByUser = NO;
     sVideoPausedForCameraIdle = NO;
+    VCamInvalidateComposeCacheLocked();
     VCamSetRuntimeStatus(@"videoFramePump", @"stopped");
 }
 
@@ -247,16 +316,13 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
         return NO;
     }
 
-    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(imageSource, 0, NULL));
-    NSUInteger width = [properties[(NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
-    NSUInteger height = [properties[(NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
-    NSUInteger maxDimension = MAX(width, height);
-    if (maxDimension == 0) maxDimension = 32768;
-
+    // Cap stills at 1280px — full-res photos freeze mediaserverd when CI
+    // re-renders them on every camera frame.
+    const NSUInteger kMaxStillDimension = 1280;
     NSDictionary *options = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxDimension),
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(kMaxStillDimension),
         (__bridge NSString *)kCGImageSourceShouldCache: @YES,
         (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES
     };
@@ -264,7 +330,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     CFRelease(imageSource);
     if (!imageRef) {
         VCamSetRuntimeStatus(@"mediaState", @"image-decode-failed");
-        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not decode the selected photo at its original pixel dimensions");
+        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not decode the selected photo");
         return NO;
     }
 
@@ -275,7 +341,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     if (imageOut) *imageOut = image;
 
     VCamSetRuntimeStatus(@"mediaState", @"loaded-image");
-    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo decoded (%zux%zu, original pixel dimensions)", decodedWidth, decodedHeight]);
+    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo decoded (%zux%zu, capped for smooth preview)", decodedWidth, decodedHeight]);
     return YES;
 }
 
@@ -286,7 +352,8 @@ static BOOL VCamPrepareVideo(NSString *path,
     if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;
 
     NSURL *url = [NSURL fileURLWithPath:path];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
+    // Precise timing forces expensive index builds inside mediaserverd — avoid it.
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
     NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
     AVAssetTrack *videoTrack = tracks.firstObject;
     if (!videoTrack) {
@@ -296,7 +363,12 @@ static BOOL VCamPrepareVideo(NSString *path,
     }
 
     if (assetOut) *assetOut = asset;
-    if (preferredTransformOut) *preferredTransformOut = videoTrack.preferredTransform;
+    // Export already bakes orientation into pixels when optimized; keep identity
+    // unless we are reading the original file.
+    if (preferredTransformOut) {
+        BOOL optimized = [path.lastPathComponent containsString:@"-optimized"];
+        *preferredTransformOut = optimized ? CGAffineTransformIdentity : videoTrack.preferredTransform;
+    }
 
     VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
     VCamSetRuntimeStatus(@"mediaDetail", @"Video opened with AVAssetReader for mediaserverd-safe playback");
@@ -371,73 +443,96 @@ void loadReplacementMedia(void) {
     @synchronized (sLock) {
         sLastCameraFrameAt = CACurrentMediaTime();
         sRefreshTicks++;
-        // Transform + enable/path must refresh every frame so RootHide disk
-        // settings and joystick motion apply immediately.
-        BOOL heavyRefresh = !sHasReadSettings || (sRefreshTicks % 5) == 0;
+        // Hot path used to read ~15 Darwin settings and write status every frame,
+        // which froze the camera. Motion keys refresh often; everything else rarely.
+        BOOL motionRefresh = !sHasReadSettings || (sRefreshTicks % 3) == 0;
+        BOOL heavyRefresh = !sHasReadSettings || (sRefreshTicks % 30) == 0;
         sHasReadSettings = YES;
+
+        if (motionRefresh) {
+            CGFloat previousOffsetX = sOffsetX;
+            CGFloat previousOffsetY = sOffsetY;
+            CGFloat previousZoom = sZoom;
+            NSInteger previousRotation = sRotation;
+            BOOL previousMirrored = sMirrored;
+            BOOL previousFill = sFillMode;
+
+            id enabledValue = VCamCopySetting(VCamEnabledKey);
+            if (enabledValue) sEnabled = [enabledValue boolValue];
+
+            sOffsetX = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetXKey), sOffsetX)));
+            sOffsetY = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetYKey), sOffsetY)));
+            sZoom = MAX(0.1, MIN(10.0, VCamNumber(VCamCopySetting(VCamZoomKey), sZoom)));
+            sRotation = (NSInteger)VCamNumber(VCamCopySetting(VCamRotationKey), sRotation);
+            id mirroredValue = VCamCopySetting(VCamMirroredKey);
+            if (mirroredValue) sMirrored = [mirroredValue boolValue];
+            NSString *fillMode = VCamCopySetting(VCamFillModeKey);
+            if ([fillMode isKindOfClass:NSString.class]) sFillMode = ![fillMode isEqualToString:@"fit"];
+
+            if (previousOffsetX != sOffsetX || previousOffsetY != sOffsetY || previousZoom != sZoom ||
+                previousRotation != sRotation || previousMirrored != sMirrored || previousFill != sFillMode) {
+                VCamInvalidateComposeCacheLocked();
+            }
+        }
+
+        if (!heavyRefresh) return;
 
         id enabledValue = VCamCopySetting(VCamEnabledKey);
         if (enabledValue) sEnabled = [enabledValue boolValue];
-        VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
 
-        sOffsetX = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetXKey), 0.0)));
-        sOffsetY = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamOffsetYKey), 0.0)));
-        sZoom = MAX(0.1, MIN(10.0, VCamNumber(VCamCopySetting(VCamZoomKey), 1.0)));
-        sRotation = (NSInteger)VCamNumber(VCamCopySetting(VCamRotationKey), 0);
-        sMirrored = [VCamCopySetting(VCamMirroredKey) boolValue];
-        NSString *fillMode = VCamCopySetting(VCamFillModeKey);
-        sFillMode = ![fillMode isKindOfClass:NSString.class] || ![fillMode isEqualToString:@"fit"];
         NSString *cameraTarget = VCamCopySetting(VCamCameraTargetKey);
         sCameraTarget = ([cameraTarget isKindOfClass:NSString.class] && cameraTarget.length)
             ? [cameraTarget copy]
             : @"both";
-        sBrightness = MAX(-0.5, MIN(0.5, VCamNumber(VCamCopySetting(VCamBrightnessKey), 0.0)));
-        sContrast = MAX(0.5, MIN(2.0, VCamNumber(VCamCopySetting(VCamContrastKey), 1.0)));
-        sSaturation = MAX(0.0, MIN(2.0, VCamNumber(VCamCopySetting(VCamSaturationKey), 1.0)));
-        sChromaEnabled = [VCamCopySetting(VCamChromaEnabledKey) boolValue];
+        CGFloat previousBrightness = sBrightness;
+        CGFloat previousContrast = sContrast;
+        CGFloat previousSaturation = sSaturation;
+        BOOL previousChroma = sChromaEnabled;
+        sBrightness = MAX(-0.5, MIN(0.5, VCamNumber(VCamCopySetting(VCamBrightnessKey), sBrightness)));
+        sContrast = MAX(0.5, MIN(2.0, VCamNumber(VCamCopySetting(VCamContrastKey), sContrast)));
+        sSaturation = MAX(0.0, MIN(2.0, VCamNumber(VCamCopySetting(VCamSaturationKey), sSaturation)));
+        id chromaEnabledValue = VCamCopySetting(VCamChromaEnabledKey);
+        if (chromaEnabledValue) sChromaEnabled = [chromaEnabledValue boolValue];
         NSString *chromaColor = VCamCopySetting(VCamChromaColorKey);
         sChromaColor = ([chromaColor isKindOfClass:NSString.class] && [chromaColor isEqualToString:@"blue"]) ? @"blue" : @"green";
-        sChromaSimilarity = MAX(0.05, MIN(0.60, VCamNumber(VCamCopySetting(VCamChromaSimilarityKey), 0.28)));
-        sChromaSmoothness = MAX(0.01, MIN(0.40, VCamNumber(VCamCopySetting(VCamChromaSmoothnessKey), 0.08)));
+        sChromaSimilarity = MAX(0.05, MIN(0.60, VCamNumber(VCamCopySetting(VCamChromaSimilarityKey), sChromaSimilarity)));
+        sChromaSmoothness = MAX(0.01, MIN(0.40, VCamNumber(VCamCopySetting(VCamChromaSmoothnessKey), sChromaSmoothness)));
+        id loopValue = VCamCopySetting(VCamLoopVideoKey);
+        if (loopValue) sLoopVideo = [loopValue boolValue];
+        else sLoopVideo = YES;
+        id pausedValue = VCamCopySetting(VCamVideoPausedKey);
+        BOOL videoPaused = pausedValue ? [pausedValue boolValue] : NO;
+        sVideoPausedSetting = videoPaused;
 
-        if (!heavyRefresh) return;
-
-        // Reuse the Enabled value already read above — do not redeclare enabledValue
-        // (that caused a compile error / blocked the 0.3.2 RootHide build).
-        if (enabledValue) {
-            VCamSetRuntimeStatus(@"enabledSettingRead", @"confirmed");
-        } else {
-            // notify_get_state / plist can briefly miss while SpringBoard is publishing.
-            // A transient miss must not restore the live camera feed.
-            VCamSetRuntimeStatus(@"enabledSettingRead", @"transient-miss-kept-last-value");
+        if (previousBrightness != sBrightness || previousContrast != sContrast ||
+            previousSaturation != sSaturation || previousChroma != sChromaEnabled) {
+            VCamInvalidateComposeCacheLocked();
         }
-        VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
-        VCamSetRuntimeStatus(@"cameraTarget", sCameraTarget ?: @"both");
-        VCamSetRuntimeStatus(@"fillMode", sFillMode ? @"fill" : @"fit");
-        BOOL videoPaused = [VCamCopySetting(VCamVideoPausedKey) boolValue];
+
+        // Status writes are expensive (disk + Darwin). Only publish when needed.
+        if (sStatusDirty) {
+            VCamSetRuntimeStatus(@"replacementEnabled", @(sEnabled));
+            VCamSetRuntimeStatus(@"cameraTarget", sCameraTarget ?: @"both");
+            VCamSetRuntimeStatus(@"fillMode", sFillMode ? @"fill" : @"fit");
+            sStatusDirty = NO;
+        }
 
         id pathValue = VCamCopySetting(VCamMediaPathKey);
         NSString *observedPath = [pathValue isKindOfClass:[NSString class]] ? [(NSString *)pathValue copy] : nil;
         NSString *observedType = VCamCopySetting(VCamMediaTypeKey);
-        VCamSetRuntimeStatus(@"mediaSelectionReceived", @(observedPath.length > 0));
-        VCamSetRuntimeStatus(@"mediaSelectionTransport", @"Shared Plist");
-        VCamSetRuntimeStatus(@"mediaSelectionFilename", observedPath.lastPathComponent ?: @"");
-        VCamSetRuntimeStatus(@"mediaSelectionType", observedType ?: @"unknown");
+        if (observedPath.length > 0) {
+            VCamSetRuntimeStatus(@"mediaSelectionReceived", @YES);
+            VCamSetRuntimeStatus(@"mediaSelectionFilename", observedPath.lastPathComponent ?: @"");
+            VCamSetRuntimeStatus(@"mediaSelectionType", observedType ?: @"unknown");
+        }
 
         if (!sEnabled) {
             if (sCurrentMode == VCamModeVideo) {
                 VCamStopVideoFramePumpLocked();
-                VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
             }
-            VCamSetRuntimeStatus(@"replacementRendered", @NO);
-            VCamSetRuntimeStatus(@"mediaState", @"disabled");
-            VCamSetRuntimeStatus(@"mediaDetail", @"Replacement is turned off");
             return;
         }
         if (![pathValue isKindOfClass:[NSString class]] || [(NSString *)pathValue length] == 0) {
-            VCamSetRuntimeStatus(@"replacementRendered", @NO);
-            VCamSetRuntimeStatus(@"mediaState", @"no-selection");
-            VCamSetRuntimeStatus(@"mediaDetail", @"mediaserverd has not received a selected media path from SpringBoard");
             return;
         }
         newPath = observedPath;
@@ -470,11 +565,12 @@ void loadReplacementMedia(void) {
         sIsLoading = YES;
         sCurrentMode = VCamModeNone;
         sReplacementImage = nil;
+        sCachedBaseImage = nil;
+        VCamInvalidateComposeCacheLocked();
         VCamStopVideoPlaybackLocked();
         sHasLoggedFirstRender = NO;
+        sStatusDirty = YES;
         VCamSetRuntimeStatus(@"replacementRendered", @NO);
-        VCamSetRuntimeStatus(@"replacementRenderedAt", nil);
-        VCamSetRuntimeStatus(@"renderError", nil);
         VCamSetRuntimeStatus(@"mediaState", @"loading");
         VCamSetRuntimeStatus(@"mediaDetail", @"Opening selected media in the camera service");
         shouldStartLoad = YES;
@@ -515,9 +611,12 @@ void loadReplacementMedia(void) {
                 VCamSetRuntimeStatus(@"mediaRetryCount", @0);
                 if (image) {
                     sReplacementImage = image;
+                    sCachedBaseImage = image.CGImage ? [CIImage imageWithCGImage:image.CGImage] : nil;
                     sCurrentMode = VCamModeImage;
+                    VCamInvalidateComposeCacheLocked();
                     VCamStopVideoPlaybackLocked();
                     VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo ready (%zux%zu)", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
+                    sStatusDirty = YES;
                 } else {
                     VCamStopVideoPlaybackLocked();
                     sVideoAsset = asset;
@@ -525,8 +624,11 @@ void loadReplacementMedia(void) {
                     sVideoPreferredTransform = preferredTransform;
                     sCurrentMode = VCamModeVideo;
                     sReplacementImage = nil;
-                    sVideoPlaybackPausedByUser = [VCamCopySetting(VCamVideoPausedKey) boolValue];
+                    sCachedBaseImage = nil;
+                    VCamInvalidateComposeCacheLocked();
+                    sVideoPlaybackPausedByUser = sVideoPausedSetting;
                     sVideoPausedForCameraIdle = NO;
+                    sStatusDirty = YES;
                     if (!sEnabled || sVideoPlaybackPausedByUser) {
                         if (sVideoPlaybackPausedByUser) VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
                     } else {
@@ -582,85 +684,25 @@ static CIImage *VCamApplyChromaKey(CIImage *image, NSString *colorName, CGFloat 
     return keyed ?: image;
 }
 
-void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
-    if (!targetBuffer) return;
-    VCamEnsureState();
-
-    UIImage *replacementImage = nil;
-    CGAffineTransform videoTransform = CGAffineTransformIdentity;
-    VCamMode mode = VCamModeNone;
-    CGFloat offsetXValue = 0.0;
-    CGFloat offsetYValue = 0.0;
-    CGFloat zoomValue = 1.0;
-    NSInteger rotationValue = 0;
-    BOOL mirroredValue = NO;
-    BOOL fillModeValue = YES;
-    CGFloat brightnessValue = 0.0;
-    CGFloat contrastValue = 1.0;
-    CGFloat saturationValue = 1.0;
-    BOOL chromaEnabledValue = NO;
-    NSString *chromaColorValue = @"green";
-    CGFloat chromaSimilarityValue = 0.28;
-    CGFloat chromaSmoothnessValue = 0.08;
-    CIContext *renderContext = nil;
-    CGColorSpaceRef renderColorSpace = NULL;
-
-    @synchronized (sLock) {
-        if (!sEnabled || sCurrentMode == VCamModeNone || !sRenderContext) return;
-        mode = sCurrentMode;
-        replacementImage = sReplacementImage;
-        videoTransform = sVideoPreferredTransform;
-        offsetXValue = sOffsetX;
-        offsetYValue = sOffsetY;
-        zoomValue = sZoom;
-        rotationValue = sRotation;
-        mirroredValue = sMirrored;
-        fillModeValue = sFillMode;
-        brightnessValue = sBrightness;
-        contrastValue = sContrast;
-        saturationValue = sSaturation;
-        chromaEnabledValue = sChromaEnabled;
-        chromaColorValue = sChromaColor ?: @"green";
-        chromaSimilarityValue = sChromaSimilarity;
-        chromaSmoothnessValue = sChromaSmoothness;
-        renderContext = sRenderContext;
-        renderColorSpace = sRenderColorSpace;
-    }
-
-    CIImage *source = nil;
-    CVPixelBufferRef videoBuffer = NULL;
-    if (mode == VCamModeImage && replacementImage.CGImage) {
-        source = [CIImage imageWithCGImage:replacementImage.CGImage];
-    } else if (mode == VCamModeVideo) {
-        @synchronized (sLock) {
-            if (sCurrentVideoBuffer) {
-                videoBuffer = sCurrentVideoBuffer;
-                CVPixelBufferRetain(videoBuffer);
-            }
-        }
-        if (videoBuffer) {
-            source = [CIImage imageWithCVPixelBuffer:videoBuffer];
-            if (!CGAffineTransformIsIdentity(videoTransform)) {
-                source = [source imageByApplyingTransform:videoTransform];
-            }
-            CGRect videoExtent = source.extent;
-            source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-videoExtent.origin.x, -videoExtent.origin.y)];
-        }
-    }
-
-    if (!source) {
-        if (videoBuffer) CVPixelBufferRelease(videoBuffer);
-        return;
-    }
-
-    size_t targetWidth = CVPixelBufferGetWidth(targetBuffer);
-    size_t targetHeight = CVPixelBufferGetHeight(targetBuffer);
-    if (targetWidth == 0 || targetHeight == 0) {
-        if (videoBuffer) CVPixelBufferRelease(videoBuffer);
-        return;
-    }
+static CIImage *VCamComposeSource(CIImage *source,
+                                  size_t targetWidth,
+                                  size_t targetHeight,
+                                  CGFloat offsetXValue,
+                                  CGFloat offsetYValue,
+                                  CGFloat zoomValue,
+                                  NSInteger rotationValue,
+                                  BOOL mirroredValue,
+                                  BOOL fillModeValue,
+                                  CGFloat brightnessValue,
+                                  CGFloat contrastValue,
+                                  CGFloat saturationValue,
+                                  BOOL chromaEnabledValue,
+                                  NSString *chromaColorValue,
+                                  CGFloat chromaSimilarityValue,
+                                  CGFloat chromaSmoothnessValue,
+                                  CVPixelBufferRef targetBuffer) {
+    if (!source) return nil;
     CGRect targetRect = CGRectMake(0, 0, targetWidth, targetHeight);
-
     CGRect sourceExtent = source.extent;
     source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-sourceExtent.origin.x,
                                                                                 -sourceExtent.origin.y)];
@@ -694,8 +736,130 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         background = [[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]]
                       imageByCroppingToRect:targetRect];
     }
-    CIImage *finalImage = [[source imageByCompositingOverImage:background] imageByCroppingToRect:targetRect];
-    // Prefer unlocked CI render; if the surface rejects it, lock for CPU write and retry.
+    return [[source imageByCompositingOverImage:background] imageByCroppingToRect:targetRect];
+}
+
+void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
+    if (!targetBuffer) return;
+    VCamEnsureState();
+
+    CIImage *baseImage = nil;
+    CIImage *cachedComposed = nil;
+    CGAffineTransform videoTransform = CGAffineTransformIdentity;
+    VCamMode mode = VCamModeNone;
+    CGFloat offsetXValue = 0.0;
+    CGFloat offsetYValue = 0.0;
+    CGFloat zoomValue = 1.0;
+    NSInteger rotationValue = 0;
+    BOOL mirroredValue = NO;
+    BOOL fillModeValue = YES;
+    CGFloat brightnessValue = 0.0;
+    CGFloat contrastValue = 1.0;
+    CGFloat saturationValue = 1.0;
+    BOOL chromaEnabledValue = NO;
+    NSString *chromaColorValue = @"green";
+    CGFloat chromaSimilarityValue = 0.28;
+    CGFloat chromaSmoothnessValue = 0.08;
+    CIContext *renderContext = nil;
+    CGColorSpaceRef renderColorSpace = NULL;
+    uint64_t composeKey = 0;
+    CVPixelBufferRef videoBuffer = NULL;
+
+    size_t targetWidth = CVPixelBufferGetWidth(targetBuffer);
+    size_t targetHeight = CVPixelBufferGetHeight(targetBuffer);
+    if (targetWidth == 0 || targetHeight == 0) return;
+    CGRect targetRect = CGRectMake(0, 0, targetWidth, targetHeight);
+
+    @synchronized (sLock) {
+        if (!sEnabled || sCurrentMode == VCamModeNone || !sRenderContext) return;
+        mode = sCurrentMode;
+        offsetXValue = sOffsetX;
+        offsetYValue = sOffsetY;
+        zoomValue = sZoom;
+        rotationValue = sRotation;
+        mirroredValue = sMirrored;
+        fillModeValue = sFillMode;
+        brightnessValue = sBrightness;
+        contrastValue = sContrast;
+        saturationValue = sSaturation;
+        chromaEnabledValue = sChromaEnabled;
+        chromaColorValue = sChromaColor ?: @"green";
+        chromaSimilarityValue = sChromaSimilarity;
+        chromaSmoothnessValue = sChromaSmoothness;
+        renderContext = sRenderContext;
+        renderColorSpace = sRenderColorSpace;
+        composeKey = VCamComposeKey(targetWidth, targetHeight);
+
+        if (mode == VCamModeImage) {
+            if (sCachedComposedImage && sCachedComposeKey == composeKey &&
+                sCachedComposeWidth == targetWidth && sCachedComposeHeight == targetHeight &&
+                !chromaEnabledValue) {
+                cachedComposed = sCachedComposedImage;
+            } else {
+                baseImage = sCachedBaseImage;
+                if (!baseImage && sReplacementImage.CGImage) {
+                    baseImage = [CIImage imageWithCGImage:sReplacementImage.CGImage];
+                    sCachedBaseImage = baseImage;
+                }
+            }
+        } else if (mode == VCamModeVideo) {
+            videoTransform = sVideoPreferredTransform;
+            if (sCurrentVideoBuffer) {
+                videoBuffer = sCurrentVideoBuffer;
+                CVPixelBufferRetain(videoBuffer);
+            }
+        }
+    }
+
+    CIImage *finalImage = cachedComposed;
+    if (!finalImage) {
+        CIImage *source = baseImage;
+        if (mode == VCamModeVideo) {
+            if (!videoBuffer) return;
+            source = [CIImage imageWithCVPixelBuffer:videoBuffer];
+            if (!CGAffineTransformIsIdentity(videoTransform)) {
+                source = [source imageByApplyingTransform:videoTransform];
+            }
+            CGRect videoExtent = source.extent;
+            source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-videoExtent.origin.x, -videoExtent.origin.y)];
+        }
+        if (!source) {
+            if (videoBuffer) CVPixelBufferRelease(videoBuffer);
+            return;
+        }
+
+        finalImage = VCamComposeSource(source,
+                                       targetWidth,
+                                       targetHeight,
+                                       offsetXValue,
+                                       offsetYValue,
+                                       zoomValue,
+                                       rotationValue,
+                                       mirroredValue,
+                                       fillModeValue,
+                                       brightnessValue,
+                                       contrastValue,
+                                       saturationValue,
+                                       chromaEnabledValue,
+                                       chromaColorValue,
+                                       chromaSimilarityValue,
+                                       chromaSmoothnessValue,
+                                       targetBuffer);
+        if (mode == VCamModeImage && finalImage && !chromaEnabledValue) {
+            @synchronized (sLock) {
+                sCachedComposedImage = finalImage;
+                sCachedComposeKey = composeKey;
+                sCachedComposeWidth = targetWidth;
+                sCachedComposeHeight = targetHeight;
+            }
+        }
+    }
+
+    if (!finalImage) {
+        if (videoBuffer) CVPixelBufferRelease(videoBuffer);
+        return;
+    }
+
     @try {
         [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];
     } @catch (__unused NSException *exception) {
@@ -704,7 +868,6 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
             [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];
             CVPixelBufferUnlockBaseAddress(targetBuffer, 0);
         } else {
-            VCamSetRuntimeStatus(@"renderError", [NSString stringWithFormat:@"CVPixelBuffer lock failed (%d)", (int)lockStatus]);
             if (videoBuffer) CVPixelBufferRelease(videoBuffer);
             return;
         }

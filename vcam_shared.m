@@ -29,7 +29,7 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.4";
+NSString * const VCamRuntimeVersion = @"0.3.5";
 
 // LordVCam / working RootHide virtual cams share state through jailbreak tmp,
 // not /var/mobile/Media. mediaserverd and SpringBoard often see different views

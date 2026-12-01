@@ -165,6 +165,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 @interface VCamJoystickView : UIView
+- (void)resetKnob;
 @property (nonatomic, copy, nullable) void (^onMove)(CGFloat normalizedX, CGFloat normalizedY);
 @property (nonatomic, copy, nullable) void (^onEnd)(void);
 @end
@@ -454,6 +455,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [stack addArrangedSubview:chooseButton];
     UIButton *resyncButton = VCamMakeButton(@"Force Sync to Camera", [UIColor colorWithRed:0.18 green:0.45 blue:0.55 alpha:1], self, @selector(forceSyncToCamera));
     [stack addArrangedSubview:resyncButton];
+    UIButton *resetAllButton = VCamMakeButton(@"Reset Framing & Effects", [UIColor colorWithWhite:1 alpha:0.14], self, @selector(resetMediaToNormal));
+    [stack addArrangedSubview:resetAllButton];
 
     _toggleButton = VCamMakeButton(@"Enable Replacement", [UIColor colorWithRed:0.13 green:0.52 blue:0.32 alpha:1], self, @selector(toggleReplacement));
     [stack addArrangedSubview:_toggleButton];
@@ -1337,6 +1340,32 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self refreshStatus];
 }
 
+- (void)resetMediaToNormal {
+    VCamSetSetting(VCamOffsetXKey, @0.0);
+    VCamSetSetting(VCamOffsetYKey, @0.0);
+    VCamSetSetting(VCamZoomKey, @1.0);
+    VCamSetSetting(VCamRotationKey, @0);
+    VCamSetSetting(VCamMirroredKey, @NO);
+    VCamSetSetting(VCamFillModeKey, @"fill");
+    VCamSetSetting(VCamBrightnessKey, @0.0);
+    VCamSetSetting(VCamContrastKey, @1.0);
+    VCamSetSetting(VCamSaturationKey, @1.0);
+    VCamSetSetting(VCamChromaEnabledKey, @NO);
+    VCamSetSetting(VCamChromaColorKey, @"green");
+    VCamSetSetting(VCamChromaSimilarityKey, @0.28);
+    VCamSetSetting(VCamChromaSmoothnessKey, @0.08);
+    VCamSetSetting(VCamVideoPausedKey, @NO);
+    VCamSetSetting(VCamLoopVideoKey, @YES);
+    VCamSetSetting(VCamCameraTargetKey, @"both");
+    if (_zoomSlider) _zoomSlider.value = 1.0;
+    if (_zoomValueLabel) _zoomValueLabel.text = @"1.00x";
+    if (_joystick) [_joystick resetKnob];
+    [self updateTransformButtons];
+    [self refreshEffectsSettings];
+    _statusLabel.text = @"Reset to normal framing & effects";
+    [self refreshStatus];
+}
+
 - (void)setMenuVisible:(BOOL)visible {
     if (!self.isViewLoaded) return;
     sMenuVisible = visible;
@@ -1434,18 +1463,24 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     AVAssetTrack *videoTrack = tracks.firstObject;
     NSArray<NSString *> *compatiblePresets = [AVAssetExportSession exportPresetsCompatibleWithAsset:asset];
 
+    // Prefer 720p for smooth mediaserverd playback (LordVCam-style). 1080p often freezes.
     NSString *preset = nil;
-    if ([compatiblePresets containsObject:AVAssetExportPreset1920x1080]) {
-        preset = AVAssetExportPreset1920x1080;
-    } else if ([compatiblePresets containsObject:AVAssetExportPreset1280x720]) {
+    if ([compatiblePresets containsObject:AVAssetExportPreset1280x720]) {
         preset = AVAssetExportPreset1280x720;
+    } else if ([compatiblePresets containsObject:AVAssetExportPresetMediumQuality]) {
+        preset = AVAssetExportPresetMediumQuality;
+    } else if ([compatiblePresets containsObject:AVAssetExportPreset960x540]) {
+        preset = AVAssetExportPreset960x540;
+    } else if ([compatiblePresets containsObject:AVAssetExportPreset1920x1080]) {
+        preset = AVAssetExportPreset1920x1080;
     }
 
     if (!videoTrack || !preset || !CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
+        // Fall back to the original file instead of failing the whole import.
+        chmod(sourcePath.fileSystemRepresentation, 0666);
+        [self finishImportAtPath:sourcePath mediaType:@"video" filename:sourcePath.lastPathComponent];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"Video format cannot be optimized for camera";
-            [self refreshStatus];
+            self->_statusLabel.text = @"Video imported without optimize (original file)";
         });
         return;
     }
@@ -1477,7 +1512,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         return;
     }
 
-    CGFloat maxDimension = [preset isEqualToString:AVAssetExportPreset1920x1080] ? 1920.0 : 1280.0;
+    CGFloat maxDimension = [preset isEqualToString:AVAssetExportPreset1920x1080] ? 1920.0
+        : ([preset isEqualToString:AVAssetExportPreset960x540] ? 960.0 : 1280.0);
     CGFloat downscale = MIN(1.0, maxDimension / MAX(renderWidth, renderHeight));
     CGFloat outputWidth = floor(renderWidth * downscale / 2.0) * 2.0;
     CGFloat outputHeight = floor(renderHeight * downscale / 2.0) * 2.0;
@@ -1519,11 +1555,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         outputPath = [[outputPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"mov"];
         filename = outputPath.lastPathComponent;
     } else {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"No compatible video output format is available";
-            [self refreshStatus];
-        });
+        chmod(sourcePath.fileSystemRepresentation, 0666);
+        [self finishImportAtPath:sourcePath mediaType:@"video" filename:sourcePath.lastPathComponent];
         return;
     }
 
@@ -1549,12 +1582,12 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
             [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
             [self finishImportAtPath:outputPath mediaType:@"video" filename:filename];
         } else {
-            NSString *reason = session.error.localizedDescription ?: @"Unknown export error";
+            // Keep the original clip so video still works even when export fails.
             [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
-            [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
+            chmod(sourcePath.fileSystemRepresentation, 0666);
+            [self finishImportAtPath:sourcePath mediaType:@"video" filename:sourcePath.lastPathComponent];
             dispatch_async(dispatch_get_main_queue(), ^{
-                self->_statusLabel.text = [NSString stringWithFormat:@"Video optimization failed: %@", reason];
-                [self refreshStatus];
+                self->_statusLabel.text = @"Video ready (used original — optimize skipped)";
             });
         }
     }];
@@ -1759,7 +1792,11 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 - (void)moveRight { [self adjustOffsetY:VCamCurrentMoveStep()]; }
 - (void)moveUp { [self adjustOffsetX:VCamCurrentMoveStep()]; }
 - (void)moveDown { [self adjustOffsetX:-VCamCurrentMoveStep()]; }
-- (void)resetPosition { VCamSetSetting(VCamOffsetXKey, @0.0); VCamSetSetting(VCamOffsetYKey, @0.0); }
+- (void)resetPosition {
+    VCamSetSetting(VCamOffsetXKey, @0.0);
+    VCamSetSetting(VCamOffsetYKey, @0.0);
+    if (_joystick) [_joystick resetKnob];
+}
 // Core Image uses a y-up coordinate system: positive angles rotate
 // counter-clockwise on screen. Keep the button labels aligned with that
 // visual direction (left = CCW, right = CW).

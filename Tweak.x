@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
+#import <QuartzCore/QuartzCore.h>
 
 // BWNodeOutput is declared by Apple's private CMCapture framework. On some
 // iOS builds it is not registered when a camera daemon first loads third-party
@@ -59,14 +60,24 @@ static NSString *VCamCameraPositionForOutput(id output) {
 }
 
 static BOOL VCamShouldReplaceCamera(id output) {
-    NSString *target = VCamCopySetting(VCamCameraTargetKey);
-    if (![target isKindOfClass:NSString.class] || target.length == 0 || [target isEqualToString:@"both"]) {
-        return YES;
+    // Avoid Darwin/plist reads on every frame — target changes rarely.
+    static NSString *sCachedTarget = nil;
+    static CFTimeInterval sCachedAt = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!sCachedTarget || (now - sCachedAt) > 0.5) {
+        NSString *target = VCamCopySetting(VCamCameraTargetKey);
+        sCachedTarget = ([target isKindOfClass:NSString.class] && target.length) ? [target copy] : @"both";
+        sCachedAt = now;
     }
+    if ([sCachedTarget isEqualToString:@"both"]) return YES;
     NSString *position = VCamCameraPositionForOutput(output);
-    VCamSetRuntimeStatus(@"lastCameraPosition", position);
+    static CFTimeInterval sLastPosLog = 0;
+    if ((now - sLastPosLog) > 2.0) {
+        VCamSetRuntimeStatus(@"lastCameraPosition", position);
+        sLastPosLog = now;
+    }
     if ([position isEqualToString:@"unknown"]) return YES;
-    return [position isEqualToString:target];
+    return [position isEqualToString:sCachedTarget];
 }
 
 static void VCamReplaceVideoSampleBuffer(CMSampleBufferRef sampleBuffer, id output, NSString *pathLabel) {

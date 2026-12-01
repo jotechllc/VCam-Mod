@@ -15,6 +15,14 @@ FOUNDATION_EXPORT NSString * const VCamMirroredKey;
 FOUNDATION_EXPORT NSString * const VCamLoopVideoKey;
 FOUNDATION_EXPORT NSString * const VCamCameraTargetKey; // both | front | back
 FOUNDATION_EXPORT NSString * const VCamFillModeKey;     // fill | fit
+FOUNDATION_EXPORT NSString * const VCamBrightnessKey;
+FOUNDATION_EXPORT NSString * const VCamContrastKey;
+FOUNDATION_EXPORT NSString * const VCamSaturationKey;
+FOUNDATION_EXPORT NSString * const VCamChromaEnabledKey;
+FOUNDATION_EXPORT NSString * const VCamChromaColorKey;      // green | blue
+FOUNDATION_EXPORT NSString * const VCamChromaSimilarityKey; // 0.05 ... 0.60
+FOUNDATION_EXPORT NSString * const VCamChromaSmoothnessKey; // 0.01 ... 0.40
+FOUNDATION_EXPORT NSString * const VCamControlOpacityKey;   // 0.20 ... 1.0
 FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);

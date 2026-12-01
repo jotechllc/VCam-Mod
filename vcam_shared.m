@@ -17,7 +17,15 @@ NSString * const VCamMirroredKey = @"Mirrored";
 NSString * const VCamLoopVideoKey = @"LoopVideo";
 NSString * const VCamCameraTargetKey = @"CameraTarget";
 NSString * const VCamFillModeKey = @"FillMode";
-NSString * const VCamRuntimeVersion = @"0.3.0";
+NSString * const VCamBrightnessKey = @"Brightness";
+NSString * const VCamContrastKey = @"Contrast";
+NSString * const VCamSaturationKey = @"Saturation";
+NSString * const VCamChromaEnabledKey = @"ChromaEnabled";
+NSString * const VCamChromaColorKey = @"ChromaColor";
+NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
+NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
+NSString * const VCamControlOpacityKey = @"ControlOpacity";
+NSString * const VCamRuntimeVersion = @"0.3.1";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -191,7 +199,8 @@ static NSString *VCamSerializeSettingValue(NSString *key, id value) {
     if (!value) return @"";
     if ([value isKindOfClass:NSString.class]) return value;
     if ([key isEqualToString:VCamEnabledKey] || [key isEqualToString:VCamVideoPausedKey] ||
-        [key isEqualToString:VCamMirroredKey] || [key isEqualToString:VCamLoopVideoKey]) {
+        [key isEqualToString:VCamMirroredKey] || [key isEqualToString:VCamLoopVideoKey] ||
+        [key isEqualToString:VCamChromaEnabledKey]) {
         return [value respondsToSelector:@selector(boolValue)] && [value boolValue] ? @"1" : @"0";
     }
     if ([value respondsToSelector:@selector(stringValue)]) return [value stringValue];
@@ -201,10 +210,17 @@ static NSString *VCamSerializeSettingValue(NSString *key, id value) {
 static id VCamDeserializeSettingValue(NSString *key, NSString *value) {
     if (value.length == 0) return nil;
     if ([key isEqualToString:VCamEnabledKey] || [key isEqualToString:VCamVideoPausedKey] ||
-        [key isEqualToString:VCamMirroredKey] || [key isEqualToString:VCamLoopVideoKey]) return @([value boolValue]);
-    if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey] || [key isEqualToString:VCamZoomKey]) return @([value doubleValue]);
+        [key isEqualToString:VCamMirroredKey] || [key isEqualToString:VCamLoopVideoKey] ||
+        [key isEqualToString:VCamChromaEnabledKey]) return @([value boolValue]);
+    if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey] || [key isEqualToString:VCamZoomKey] ||
+        [key isEqualToString:VCamBrightnessKey] || [key isEqualToString:VCamContrastKey] ||
+        [key isEqualToString:VCamSaturationKey] || [key isEqualToString:VCamChromaSimilarityKey] ||
+        [key isEqualToString:VCamChromaSmoothnessKey] || [key isEqualToString:VCamControlOpacityKey]) {
+        return @([value doubleValue]);
+    }
     if ([key isEqualToString:VCamRotationKey]) return @([value integerValue]);
-    if ([key isEqualToString:VCamCameraTargetKey] || [key isEqualToString:VCamFillModeKey]) return value;
+    if ([key isEqualToString:VCamCameraTargetKey] || [key isEqualToString:VCamFillModeKey] ||
+        [key isEqualToString:VCamChromaColorKey]) return value;
     return value;
 }
 
@@ -369,7 +385,7 @@ void VCamResetRuntimeStatus(void) {
 }
 
 NSString *VCamMediaDirectory(void) {
-    // Keep replacement files in the same shared temporary area that worked
-    // with the original mediaserverd implementation (/tmp/test.png).
-    return @"/tmp/VCamMedia";
+    // RootHide can give SpringBoard and mediaserverd different /tmp views.
+    // Store imported media under the shared mobile Media tree instead.
+    return @"/var/mobile/Media/VCam/Media";
 }

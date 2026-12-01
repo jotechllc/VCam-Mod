@@ -265,11 +265,27 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     VCamJoystickView *_joystick;
     UIButton *_logsButton;
     UIButton *_settingsButton;
+    UIButton *_effectsButton;
     UIStackView *_settingsContainer;
+    UIStackView *_effectsContainer;
     UILabel *_movementStepLabel;
     UILabel *_zoomStepLabel;
+    UILabel *_brightnessLabel;
+    UILabel *_contrastLabel;
+    UILabel *_saturationLabel;
+    UILabel *_chromaLabel;
+    UILabel *_opacityLabel;
     UISlider *_movementStepSlider;
     UISlider *_zoomStepSlider;
+    UISlider *_brightnessSlider;
+    UISlider *_contrastSlider;
+    UISlider *_saturationSlider;
+    UISlider *_chromaSimilaritySlider;
+    UISlider *_opacitySlider;
+    UIButton *_chromaToggleButton;
+    UIButton *_chromaGreenButton;
+    UIButton *_chromaBlueButton;
+    UIVisualEffectView *_panelBlur;
     UIButton *_backdrop;
     UIView *_panel;
     NSLayoutConstraint *_panelWidthConstraint;
@@ -330,13 +346,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     blur.translatesAutoresizingMaskIntoConstraints = NO;
     blur.layer.cornerRadius = 22;
     blur.layer.masksToBounds = YES;
-    blur.layer.borderWidth = 1;
-    blur.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    blur.layer.borderWidth = 1.4;
+    blur.layer.borderColor = [UIColor colorWithRed:0.25 green:0.85 blue:0.90 alpha:0.75].CGColor;
     _panel = blur;
+    _panelBlur = blur;
     _panel.hidden = YES;
     [self.view addSubview:blur];
-    CGFloat panelWidth = MIN(UIScreen.mainScreen.bounds.size.width - 32.0, 350.0);
-    CGFloat panelHeight = MIN(UIScreen.mainScreen.bounds.size.height - 72.0, 470.0);
+    CGFloat panelWidth = MIN(UIScreen.mainScreen.bounds.size.width - 28.0, 360.0);
+    CGFloat panelHeight = MIN(UIScreen.mainScreen.bounds.size.height - 56.0, 560.0);
     _panelWidthConstraint = [blur.widthAnchor constraintEqualToConstant:panelWidth];
     _panelHeightConstraint = [blur.heightAnchor constraintEqualToConstant:panelHeight];
     [NSLayoutConstraint activateConstraints:@[
@@ -379,7 +396,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     titleGroup.alignment = UIStackViewAlignmentLeading;
     titleGroup.spacing = 1;
     UILabel *title = VCamMakeLabel(@"VCam Studio", [UIFont systemFontOfSize:22 weight:UIFontWeightBold], UIColor.whiteColor);
-    UILabel *byline = VCamMakeLabel(@"Virtual camera controls", [UIFont systemFontOfSize:11 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.58]);
+    UILabel *byline = VCamMakeLabel(@"Studio controls · media · framing · effects", [UIFont systemFontOfSize:11 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.58]);
     [titleGroup addArrangedSubview:title];
     [titleGroup addArrangedSubview:byline];
     [header addArrangedSubview:titleGroup];
@@ -472,7 +489,88 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
     UILabel *settingsHint = VCamMakeLabel(@"Smaller steps give finer control. Larger steps move or zoom faster.", [UIFont systemFontOfSize:11], [UIColor colorWithWhite:1 alpha:0.58]);
     [_settingsContainer addArrangedSubview:settingsHint];
+
+    _opacityLabel = VCamMakeLabel(@"Control dimming", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.82]);
+    [_settingsContainer addArrangedSubview:_opacityLabel];
+    _opacitySlider = [[UISlider alloc] init];
+    _opacitySlider.minimumValue = 0.20;
+    _opacitySlider.maximumValue = 1.0;
+    _opacitySlider.value = 1.0;
+    _opacitySlider.continuous = YES;
+    [_opacitySlider addTarget:self action:@selector(opacityChanged:) forControlEvents:UIControlEventValueChanged];
+    [_settingsContainer addArrangedSubview:_opacitySlider];
+    UILabel *opacityHint = VCamMakeLabel(@"Lower opacity dims menus while filming so controls stay usable without blocking the scene.", [UIFont systemFontOfSize:11], [UIColor colorWithWhite:1 alpha:0.58]);
+    [_settingsContainer addArrangedSubview:opacityHint];
     [self refreshStepSettings];
+
+    _effectsButton = VCamMakeButton(@"Effects · Light · Chroma", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleEffects));
+    [stack addArrangedSubview:_effectsButton];
+
+    UIStackView *effectsStack = [[UIStackView alloc] init];
+    effectsStack.axis = UILayoutConstraintAxisVertical;
+    effectsStack.spacing = 8;
+    effectsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    _effectsContainer = effectsStack;
+    _effectsContainer.hidden = YES;
+    _effectsContainer.layoutMargins = UIEdgeInsetsMake(10, 12, 10, 12);
+    _effectsContainer.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
+    _effectsContainer.layer.cornerRadius = 12;
+    [_effectsContainer setLayoutMarginsRelativeArrangement:YES];
+    [stack addArrangedSubview:_effectsContainer];
+
+    UILabel *effectsTitle = VCamMakeLabel(@"Look adjustments", [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold], UIColor.whiteColor);
+    [_effectsContainer addArrangedSubview:effectsTitle];
+
+    _brightnessLabel = VCamMakeLabel(@"Brightness", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.82]);
+    [_effectsContainer addArrangedSubview:_brightnessLabel];
+    _brightnessSlider = [[UISlider alloc] init];
+    _brightnessSlider.minimumValue = -0.45;
+    _brightnessSlider.maximumValue = 0.45;
+    _brightnessSlider.value = 0;
+    _brightnessSlider.continuous = YES;
+    [_brightnessSlider addTarget:self action:@selector(brightnessChanged:) forControlEvents:UIControlEventValueChanged];
+    [_effectsContainer addArrangedSubview:_brightnessSlider];
+
+    _contrastLabel = VCamMakeLabel(@"Contrast", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.82]);
+    [_effectsContainer addArrangedSubview:_contrastLabel];
+    _contrastSlider = [[UISlider alloc] init];
+    _contrastSlider.minimumValue = 0.6;
+    _contrastSlider.maximumValue = 1.8;
+    _contrastSlider.value = 1.0;
+    _contrastSlider.continuous = YES;
+    [_contrastSlider addTarget:self action:@selector(contrastChanged:) forControlEvents:UIControlEventValueChanged];
+    [_effectsContainer addArrangedSubview:_contrastSlider];
+
+    _saturationLabel = VCamMakeLabel(@"Saturation", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.82]);
+    [_effectsContainer addArrangedSubview:_saturationLabel];
+    _saturationSlider = [[UISlider alloc] init];
+    _saturationSlider.minimumValue = 0.0;
+    _saturationSlider.maximumValue = 2.0;
+    _saturationSlider.value = 1.0;
+    _saturationSlider.continuous = YES;
+    [_saturationSlider addTarget:self action:@selector(saturationChanged:) forControlEvents:UIControlEventValueChanged];
+    [_effectsContainer addArrangedSubview:_saturationSlider];
+
+    _chromaToggleButton = VCamMakeButton(@"Chroma Key: Off", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleChromaKey));
+    [_effectsContainer addArrangedSubview:_chromaToggleButton];
+    UIStackView *chromaColorRow = [self horizontalRow];
+    _chromaGreenButton = VCamMakeButton(@"Green", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectChromaGreen));
+    _chromaBlueButton = VCamMakeButton(@"Blue", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(selectChromaBlue));
+    [chromaColorRow addArrangedSubview:_chromaGreenButton];
+    [chromaColorRow addArrangedSubview:_chromaBlueButton];
+    [_effectsContainer addArrangedSubview:chromaColorRow];
+    _chromaLabel = VCamMakeLabel(@"Chroma sensitivity", [UIFont systemFontOfSize:12 weight:UIFontWeightMedium], [UIColor colorWithWhite:1 alpha:0.82]);
+    [_effectsContainer addArrangedSubview:_chromaLabel];
+    _chromaSimilaritySlider = [[UISlider alloc] init];
+    _chromaSimilaritySlider.minimumValue = 0.08;
+    _chromaSimilaritySlider.maximumValue = 0.55;
+    _chromaSimilaritySlider.value = 0.28;
+    _chromaSimilaritySlider.continuous = YES;
+    [_chromaSimilaritySlider addTarget:self action:@selector(chromaSimilarityChanged:) forControlEvents:UIControlEventValueChanged];
+    [_effectsContainer addArrangedSubview:_chromaSimilaritySlider];
+    UILabel *chromaHint = VCamMakeLabel(@"Chroma keys green/blue out of your media so the live camera shows through.", [UIFont systemFontOfSize:11], [UIColor colorWithWhite:1 alpha:0.58]);
+    [_effectsContainer addArrangedSubview:chromaHint];
+    [self refreshEffectsSettings];
 
     _logsButton = VCamMakeButton(@"View Logs", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleLogs));
     [stack addArrangedSubview:_logsButton];
@@ -1020,7 +1118,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     } else if ([mediaState isEqualToString:@"no-selection"]) {
         [lines addObject:@"Action: choose a photo or video."];
     } else if ([mediaState isEqualToString:@"file-not-readable"]) {
-        [lines addObject:@"Action: check Media file access and errno; confirm the camera daemon can open the file under /tmp/VCamMedia."];
+        [lines addObject:@"Action: check Media file access and errno; confirm mediaserverd can open /var/mobile/Media/VCam/Media."];
     } else if ([mediaState isEqualToString:@"video-player-failed"]) {
         [lines addObject:@"Action: video playback was stopped safely. Re-import a compatible video; check Video player error for details."];
     } else if ([mediaState containsString:@"failed"] || [mediaState containsString:@"not-found"] || [mediaState containsString:@"missing"]) {
@@ -1053,6 +1151,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self updateControlVisibilityButton];
     [self updateVideoButton];
     [self updateTransformButtons];
+    [self applyControlOpacity];
 }
 
 - (void)toggleLogs {
@@ -1133,6 +1232,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!VCamCopySetting(VCamFillModeKey)) VCamSetSetting(VCamFillModeKey, @"fill");
     if (!VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
     if (!VCamCopySetting(VCamMirroredKey)) VCamSetSetting(VCamMirroredKey, @NO);
+    if (!VCamCopySetting(VCamBrightnessKey)) VCamSetSetting(VCamBrightnessKey, @0.0);
+    if (!VCamCopySetting(VCamContrastKey)) VCamSetSetting(VCamContrastKey, @1.0);
+    if (!VCamCopySetting(VCamSaturationKey)) VCamSetSetting(VCamSaturationKey, @1.0);
+    if (!VCamCopySetting(VCamChromaEnabledKey)) VCamSetSetting(VCamChromaEnabledKey, @NO);
+    if (!VCamCopySetting(VCamChromaColorKey)) VCamSetSetting(VCamChromaColorKey, @"green");
+    if (!VCamCopySetting(VCamChromaSimilarityKey)) VCamSetSetting(VCamChromaSimilarityKey, @0.28);
+    if (!VCamCopySetting(VCamChromaSmoothnessKey)) VCamSetSetting(VCamChromaSmoothnessKey, @0.08);
+    if (!VCamCopySetting(VCamControlOpacityKey)) VCamSetSetting(VCamControlOpacityKey, @1.0);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_statusLabel.text = [mediaType isEqualToString:@"video"]
@@ -1262,7 +1369,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
             [outputAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
             [outputAttributes[NSFileSize] unsignedLongLongValue] > 0;
         if (exported) {
-            chmod(outputPath.fileSystemRepresentation, 0644);
+            chmod(outputPath.fileSystemRepresentation, 0666);
+            chmod(VCamMediaDirectory().fileSystemRepresentation, 0777);
             [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
             [self finishImportAtPath:outputPath mediaType:@"video" filename:filename];
         } else {
@@ -1298,7 +1406,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSError *directoryError = nil;
         [fileManager createDirectoryAtPath:directory
                withIntermediateDirectories:YES
-                                attributes:@{ NSFilePosixPermissions: @0755 }
+                                attributes:@{ NSFilePosixPermissions: @0777 }
                                      error:&directoryError];
         if (directoryError) {
             dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not create shared media folder"; });
@@ -1316,8 +1424,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
             return;
         }
 
-        chmod(directory.fileSystemRepresentation, 0755);
-        chmod(destination.fileSystemRepresentation, 0644);
+        chmod(directory.fileSystemRepresentation, 0777);
+        chmod(destination.fileSystemRepresentation, 0666);
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:destination error:nil];
         if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
             [fileManager removeItemAtPath:destination error:nil];
@@ -1347,6 +1455,90 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!_settingsContainer.hidden) [self refreshStepSettings];
 }
 
+- (void)toggleEffects {
+    _effectsContainer.hidden = !_effectsContainer.hidden;
+    [_effectsButton setTitle:(_effectsContainer.hidden ? @"Effects · Light · Chroma" : @"Hide Effects") forState:UIControlStateNormal];
+    if (!_effectsContainer.hidden) [self refreshEffectsSettings];
+}
+
+- (void)applyControlOpacity {
+    CGFloat opacity = [VCamCopySetting(VCamControlOpacityKey) respondsToSelector:@selector(doubleValue)]
+        ? [VCamCopySetting(VCamControlOpacityKey) doubleValue] : 1.0;
+    opacity = MAX(0.20, MIN(1.0, opacity));
+    if (_panel) _panel.alpha = opacity;
+    if (_floatingPanel) _floatingPanel.alpha = opacity;
+    if (_floatingControl) _floatingControl.alpha = MAX(opacity, 0.45);
+    if (_opacityLabel) _opacityLabel.text = [NSString stringWithFormat:@"Control dimming: %.0f%%", opacity * 100.0];
+    if (_opacitySlider && fabs(_opacitySlider.value - opacity) > 0.001) _opacitySlider.value = opacity;
+}
+
+- (void)opacityChanged:(UISlider *)slider {
+    VCamSetSetting(VCamControlOpacityKey, @(MAX(0.20, MIN(1.0, slider.value))));
+    [self applyControlOpacity];
+}
+
+- (void)brightnessChanged:(UISlider *)slider {
+    VCamSetSetting(VCamBrightnessKey, @(slider.value));
+    _brightnessLabel.text = [NSString stringWithFormat:@"Brightness: %+.2f", slider.value];
+}
+
+- (void)contrastChanged:(UISlider *)slider {
+    VCamSetSetting(VCamContrastKey, @(slider.value));
+    _contrastLabel.text = [NSString stringWithFormat:@"Contrast: %.2f", slider.value];
+}
+
+- (void)saturationChanged:(UISlider *)slider {
+    VCamSetSetting(VCamSaturationKey, @(slider.value));
+    _saturationLabel.text = [NSString stringWithFormat:@"Saturation: %.2f", slider.value];
+}
+
+- (void)chromaSimilarityChanged:(UISlider *)slider {
+    VCamSetSetting(VCamChromaSimilarityKey, @(slider.value));
+    _chromaLabel.text = [NSString stringWithFormat:@"Chroma sensitivity: %.2f", slider.value];
+}
+
+- (void)toggleChromaKey {
+    BOOL enabled = [VCamCopySetting(VCamChromaEnabledKey) boolValue];
+    VCamSetSetting(VCamChromaEnabledKey, @(!enabled));
+    [self refreshEffectsSettings];
+}
+
+- (void)selectChromaGreen {
+    VCamSetSetting(VCamChromaColorKey, @"green");
+    [self refreshEffectsSettings];
+}
+
+- (void)selectChromaBlue {
+    VCamSetSetting(VCamChromaColorKey, @"blue");
+    [self refreshEffectsSettings];
+}
+
+- (void)refreshEffectsSettings {
+    CGFloat brightness = [VCamCopySetting(VCamBrightnessKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamBrightnessKey) doubleValue] : 0.0;
+    CGFloat contrast = [VCamCopySetting(VCamContrastKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamContrastKey) doubleValue] : 1.0;
+    CGFloat saturation = [VCamCopySetting(VCamSaturationKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamSaturationKey) doubleValue] : 1.0;
+    CGFloat similarity = [VCamCopySetting(VCamChromaSimilarityKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamChromaSimilarityKey) doubleValue] : 0.28;
+    BOOL chromaOn = [VCamCopySetting(VCamChromaEnabledKey) boolValue];
+    NSString *chromaColor = VCamCopySetting(VCamChromaColorKey);
+    if (![chromaColor isKindOfClass:NSString.class]) chromaColor = @"green";
+    _brightnessSlider.value = brightness;
+    _contrastSlider.value = contrast;
+    _saturationSlider.value = saturation;
+    _chromaSimilaritySlider.value = similarity;
+    _brightnessLabel.text = [NSString stringWithFormat:@"Brightness: %+.2f", brightness];
+    _contrastLabel.text = [NSString stringWithFormat:@"Contrast: %.2f", contrast];
+    _saturationLabel.text = [NSString stringWithFormat:@"Saturation: %.2f", saturation];
+    _chromaLabel.text = [NSString stringWithFormat:@"Chroma sensitivity: %.2f", similarity];
+    [_chromaToggleButton setTitle:(chromaOn ? @"Chroma Key: On" : @"Chroma Key: Off") forState:UIControlStateNormal];
+    _chromaToggleButton.backgroundColor = chromaOn
+        ? [UIColor colorWithRed:0.12 green:0.55 blue:0.62 alpha:1.0]
+        : [UIColor colorWithWhite:1 alpha:0.12];
+    UIColor *idle = [UIColor colorWithWhite:1 alpha:0.12];
+    UIColor *active = [UIColor colorWithRed:0.12 green:0.55 blue:0.62 alpha:1.0];
+    _chromaGreenButton.backgroundColor = [chromaColor isEqualToString:@"green"] ? active : idle;
+    _chromaBlueButton.backgroundColor = [chromaColor isEqualToString:@"blue"] ? active : idle;
+}
+
 - (void)refreshStepSettings {
     CGFloat moveStep = VCamCurrentMoveStep();
     CGFloat zoomStep = VCamCurrentZoomStep();
@@ -1357,6 +1549,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _movementStepSlider.value = (float)moveIndex;
     _zoomStepSlider.value = (float)zoomIndex;
     _movementStepLabel.text = [NSString stringWithFormat:@"Movement per tap: %.1f%%", moveStep * 100.0];
+    [self applyControlOpacity];
     _zoomStepLabel.text = [NSString stringWithFormat:@"Zoom per tap: %.2f×", zoomStep];
 }
 

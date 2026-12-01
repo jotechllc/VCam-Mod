@@ -4,6 +4,10 @@
 #import <time.h>
 #import <dispatch/dispatch.h>
 
+#if VCAM_ROOTHIDE
+#import <roothide.h>
+#endif
+
 NSString * const VCamPreferenceDomain = @"com.tinysweet.vcamios";
 NSString * const VCamMediaPathKey = @"MediaPath";
 NSString * const VCamMediaTypeKey = @"MediaType";
@@ -25,23 +29,57 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.3";
+NSString * const VCamRuntimeVersion = @"0.3.4";
+
+// LordVCam / working RootHide virtual cams share state through jailbreak tmp,
+// not /var/mobile/Media. mediaserverd and SpringBoard often see different views
+// of the Media tree under RootHide, which made the menu show "hook not installed"
+// even when the daemon dylib was loaded (Darwin heartbeat still worked).
+static NSString *VCamSharedDirectory(void) {
+    static NSString *directory = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+#if VCAM_ROOTHIDE
+        directory = jbroot(@"/var/tmp/VCamStudio");
+#else
+        directory = @"/private/var/tmp/VCamStudio";
+#endif
+    });
+    return directory;
+}
+
+static NSArray<NSString *> *VCamLegacySharedDirectories(void) {
+    // Read fallbacks so upgrades from 0.3.x keep working until media is re-imported.
+    return @[
+        @"/private/var/tmp/VCamStudio",
+        @"/var/tmp/VCamStudio",
+        @"/var/mobile/Media/VCam"
+    ];
+}
 
 static NSString *VCamPreferencesDirectory(void) {
-    // Keep persistent preferences outside /tmp; only the selected media is temporary.
-    return @"/var/mobile/Media/VCam";
+    return VCamSharedDirectory();
 }
 
 static NSString *VCamPreferencesFilePath(void) {
     return [VCamPreferencesDirectory() stringByAppendingPathComponent:@"settings.plist"];
 }
 
+static NSArray<NSString *> *VCamPreferencesSearchPaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *primary = VCamPreferencesFilePath();
+    if (primary) [paths addObject:primary];
+    for (NSString *directory in VCamLegacySharedDirectories()) {
+        NSString *candidate = [directory stringByAppendingPathComponent:@"settings.plist"];
+        if (candidate.length && ![paths containsObject:candidate]) [paths addObject:candidate];
+    }
+    return paths;
+}
+
 // On iOS 17.x (including 17.5.1) the supported camera path for this tweak is
-// mediaserverd. Do not report cameracaptured as a required daemon on OS
-// versions where it is not part of the camera delivery path.
+// mediaserverd. cameracaptured / applecamerad exist on some builds.
 static NSArray<NSString *> *VCamCameraDaemonNames(void) {
-    // cameracaptured exists on some iOS 17 builds; heartbeat reports whichever is alive.
-    return @[@"mediaserverd", @"cameracaptured"];
+    return @[@"mediaserverd", @"cameracaptured", @"applecamerad"];
 }
 
 static NSString *VCamCurrentDaemonName(void) {
@@ -53,13 +91,24 @@ static NSString *VCamCurrentDaemonName(void) {
 }
 
 static NSString *VCamRuntimeStatusDirectory(void) {
-    // Keep diagnostics on the shared mobile Media tree for RootHide.
-    return @"/var/mobile/Media/VCam/Status";
+    return [VCamSharedDirectory() stringByAppendingPathComponent:@"Status"];
 }
 
 static NSString *VCamRuntimeStatusFilePathForProcess(NSString *processName) {
     NSString *filename = [NSString stringWithFormat:@"runtime-status-%@.plist", processName];
     return [VCamRuntimeStatusDirectory() stringByAppendingPathComponent:filename];
+}
+
+static NSArray<NSString *> *VCamRuntimeStatusSearchPathsForProcess(NSString *processName) {
+    NSString *filename = [NSString stringWithFormat:@"runtime-status-%@.plist", processName];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *primary = VCamRuntimeStatusFilePathForProcess(processName);
+    if (primary) [paths addObject:primary];
+    for (NSString *directory in VCamLegacySharedDirectories()) {
+        NSString *candidate = [[directory stringByAppendingPathComponent:@"Status"] stringByAppendingPathComponent:filename];
+        if (candidate.length && ![paths containsObject:candidate]) [paths addObject:candidate];
+    }
+    return paths;
 }
 
 static BOOL VCamEnsureRuntimeStatusDirectory(void) {
@@ -74,9 +123,19 @@ static BOOL VCamEnsureRuntimeStatusDirectory(void) {
     return ok;
 }
 
+static NSString *VCamStatusStateName(NSString *processName, NSString *key) {
+    return [NSString stringWithFormat:@"%@.status.%@.%@", VCamPreferenceDomain, processName, key];
+}
+
 static NSDictionary *VCamReadRuntimeStatusForProcess(NSString *processName) {
-    NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:VCamRuntimeStatusFilePathForProcess(processName)];
-    return [status isKindOfClass:[NSDictionary class]] ? status : @{};
+    NSMutableDictionary *status = [NSMutableDictionary dictionary];
+    for (NSString *path in VCamRuntimeStatusSearchPathsForProcess(processName)) {
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![disk isKindOfClass:NSDictionary.class]) continue;
+        [status addEntriesFromDictionary:disk];
+        break;
+    }
+    return status;
 }
 
 static NSString *VCamHeartbeatName(NSString *processName) {
@@ -257,23 +316,30 @@ static BOOL VCamEnsurePreferencesDirectory(void) {
 id VCamCopySetting(NSString *key) {
     if (key.length == 0) return nil;
 
-    // Prefer the shared on-disk plist. RootHide can isolate Darwin notify state
-    // or /tmp, but /var/mobile/Media/VCam is visible to SpringBoard + mediaserverd.
-    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:VCamPreferencesFilePath()];
-    if ([settings isKindOfClass:NSDictionary.class]) {
-        id diskValue = settings[key];
-        if (diskValue) return diskValue;
-    }
-
+    // Darwin first: RootHide can give SpringBoard and mediaserverd different
+    // filesystem views, but notify state is process-shared.
     NSString *publishedValue = nil;
     if (VCamReadPublishedStringSetting(key, &publishedValue)) {
-        return VCamDeserializeSettingValue(key, publishedValue);
+        id value = VCamDeserializeSettingValue(key, publishedValue);
+        if (value != nil) return value;
+        if ([key isEqualToString:VCamMediaPathKey]) return nil;
+    }
+
+    for (NSString *path in VCamPreferencesSearchPaths()) {
+        NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![settings isKindOfClass:NSDictionary.class]) continue;
+        id diskValue = settings[key];
+        if (diskValue) return diskValue;
     }
     return nil;
 }
 
 void VCamSetSetting(NSString *key, id value) {
     if (key.length == 0) return;
+    // Publish Darwin immediately so mediaserverd can see joystick / enable changes
+    // even when the RootHide disk views diverge.
+    VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+
     NSString *path = VCamPreferencesFilePath();
     @synchronized (VCamPreferenceDomain) {
         NSMutableDictionary *settings = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy];
@@ -286,19 +352,46 @@ void VCamSetSetting(NSString *key, id value) {
             else NSLog(@"[VCam] failed to write shared settings %@", path);
         }
     }
-
-    // Also publish over Darwin notify for clients that can see it.
-    VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
 }
 
 void VCamRepublishAllSettings(void) {
-    NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:VCamPreferencesFilePath()];
+    NSDictionary *settings = nil;
+    for (NSString *path in VCamPreferencesSearchPaths()) {
+        settings = [NSDictionary dictionaryWithContentsOfFile:path];
+        if ([settings isKindOfClass:NSDictionary.class] && settings.count > 0) break;
+    }
     if (![settings isKindOfClass:NSDictionary.class]) return;
     [settings enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
         (void)stop;
         if (![key isKindOfClass:NSString.class]) return;
         VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
     }];
+}
+
+static void VCamMergePublishedStatus(NSMutableDictionary *status, NSString *processName) {
+    if (!status || processName.length == 0) return;
+    NSArray<NSString *> *keys = @[
+        @"runtimeVersion", @"hookState", @"hookDetail", @"hookAttempts", @"subclassHookCount",
+        @"cameraFramesSeen", @"cameraFrameSize", @"cameraHookPath", @"lastCameraPosition",
+        @"replacementRendered", @"renderedFrameSize", @"renderError",
+        @"mediaState", @"mediaDetail", @"mediaFileAccess", @"mediaSelectionReceived",
+        @"mediaSelectionFilename", @"mediaSelectionType", @"replacementEnabled",
+        @"videoFramePump", @"videoFrameSize", @"videoPlayerError", @"stillHookState",
+        @"cmCapturePath", @"sharedDirectory"
+    ];
+    for (NSString *key in keys) {
+        NSString *published = nil;
+        if (!VCamReadPublishedStringSetting(VCamStatusStateName(processName, key), &published)) continue;
+        if (published.length == 0) continue;
+        if ([key isEqualToString:@"cameraFramesSeen"] || [key isEqualToString:@"replacementRendered"] ||
+            [key isEqualToString:@"mediaSelectionReceived"] || [key isEqualToString:@"replacementEnabled"]) {
+            status[key] = @([published boolValue]);
+        } else if ([key isEqualToString:@"hookAttempts"] || [key isEqualToString:@"subclassHookCount"]) {
+            status[key] = @([published integerValue]);
+        } else {
+            status[key] = published;
+        }
+    }
 }
 
 NSDictionary *VCamCopyRuntimeStatus(void) {
@@ -310,6 +403,7 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
     for (NSString *processName in VCamCameraDaemonNames()) {
         NSMutableDictionary *status = [VCamReadRuntimeStatusForProcess(processName) mutableCopy];
         if (!status) status = [NSMutableDictionary dictionary];
+        VCamMergePublishedStatus(status, processName);
 
         uint64_t heartbeat = VCamReadHeartbeatForProcess(processName);
         BOOL heartbeatCurrent = heartbeat > 0 && now >= heartbeat && (now - heartbeat) <= 8;
@@ -317,9 +411,9 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
         status[@"daemonLoaded"] = @(heartbeatCurrent);
         status[@"heartbeatTimestamp"] = @(heartbeat);
         status[@"heartbeatAgeSeconds"] = heartbeat > 0 && now >= heartbeat ? @(now - heartbeat) : @(-1);
-        if (heartbeatCurrent && ![status[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion]) {
-            status[@"runtimeVersion"] = VCamRuntimeVersion;
-            status[@"daemonPID"] = @0; // heartbeat proves the injected runtime is alive; PID may be sandbox-hidden.
+        // Only claim our runtime version when the daemon actually published it.
+        if (heartbeatCurrent && !status[@"runtimeVersion"]) {
+            status[@"runtimeVersion"] = @"heartbeat-only";
         }
         daemonStatuses[processName] = [status copy];
 
@@ -342,7 +436,6 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
     }
 
     NSMutableDictionary *combined = [newestStatus mutableCopy] ?: [NSMutableDictionary dictionary];
-    // OR heartbeat across camera daemons so UI does not miss an alive mediaserverd.
     BOOL anyAlive = NO;
     for (NSDictionary *status in daemonStatuses.allValues) {
         if ([status[@"daemonLoaded"] boolValue]) {
@@ -352,6 +445,7 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
     }
     combined[@"daemonLoaded"] = @(anyAlive);
     combined[@"daemonStatuses"] = [daemonStatuses copy];
+    combined[@"sharedDirectory"] = VCamSharedDirectory();
     return [combined copy];
 }
 
@@ -359,18 +453,41 @@ void VCamSetRuntimeStatus(NSString *key, id value) {
     if (key.length == 0) return;
     NSString *processName = VCamCurrentDaemonName();
     NSString *path = VCamRuntimeStatusFilePathForProcess(processName);
+
+    // Always mirror important diagnostics over Darwin so SpringBoard can see
+    // hookState even when RootHide isolates the status plist path.
+    NSString *serialized = nil;
+    if ([value isKindOfClass:NSString.class]) serialized = value;
+    else if ([value respondsToSelector:@selector(stringValue)]) serialized = [value stringValue];
+    else if ([value respondsToSelector:@selector(boolValue)] &&
+             ([key isEqualToString:@"cameraFramesSeen"] || [key isEqualToString:@"replacementRendered"] ||
+              [key isEqualToString:@"mediaSelectionReceived"] || [key isEqualToString:@"replacementEnabled"])) {
+        serialized = [value boolValue] ? @"1" : @"0";
+    } else if (value) {
+        serialized = [value description];
+    } else {
+        serialized = @"";
+    }
+    VCamPublishStringSetting(VCamStatusStateName(processName, key), serialized ?: @"");
+
     @synchronized (processName) {
         NSMutableDictionary *status = [VCamReadRuntimeStatusForProcess(processName) mutableCopy];
         if (!status) status = [NSMutableDictionary dictionary];
         status[@"daemonProcess"] = processName;
+        status[@"runtimeVersion"] = VCamRuntimeVersion;
+        status[@"sharedDirectory"] = VCamSharedDirectory();
         id oldValue = status[key];
-        if (value && [oldValue isEqual:value]) return;
-        if (!value && !oldValue) return;
-        if (value) status[key] = value;
-        else [status removeObjectForKey:key];
+        if (value && [oldValue isEqual:value]) {
+            // Still ensure runtimeVersion / sharedDirectory are on disk.
+        } else if (!value && !oldValue) {
+            return;
+        } else {
+            if (value) status[key] = value;
+            else [status removeObjectForKey:key];
+        }
         if (!VCamEnsureRuntimeStatusDirectory()) return;
         BOOL didWrite = [status writeToFile:path atomically:YES];
-        if (didWrite) chmod(path.fileSystemRepresentation, 0644);
+        if (didWrite) chmod(path.fileSystemRepresentation, 0666);
         else NSLog(@"[VCam] failed to write runtime status %@", path);
     }
 }
@@ -386,16 +503,23 @@ void VCamResetRuntimeStatus(void) {
         @"hookState": @"searching",
         @"cameraFramesSeen": @NO,
         @"mediaState": @"not-checked",
-        @"replacementRendered": @NO
+        @"replacementRendered": @NO,
+        @"sharedDirectory": VCamSharedDirectory() ?: @""
     };
     NSString *path = VCamRuntimeStatusFilePathForProcess(processName);
     @synchronized (processName) {
         if (VCamEnsureRuntimeStatusDirectory()) {
             BOOL didWrite = [initial writeToFile:path atomically:YES];
-            if (didWrite) chmod(path.fileSystemRepresentation, 0644);
+            if (didWrite) chmod(path.fileSystemRepresentation, 0666);
             else NSLog(@"[VCam] failed to reset runtime status %@", path);
         }
     }
+
+    VCamPublishStringSetting(VCamStatusStateName(processName, @"runtimeVersion"), VCamRuntimeVersion);
+    VCamPublishStringSetting(VCamStatusStateName(processName, @"hookState"), @"searching");
+    VCamPublishStringSetting(VCamStatusStateName(processName, @"sharedDirectory"), VCamSharedDirectory() ?: @"");
+    VCamPublishStringSetting(VCamStatusStateName(processName, @"cameraFramesSeen"), @"0");
+    VCamPublishStringSetting(VCamStatusStateName(processName, @"replacementRendered"), @"0");
 
     // Publish immediately, then refresh every 2 seconds. A stale state expires
     // after 8 seconds in SpringBoard, so a crashed/restarted daemon is detected.
@@ -417,7 +541,6 @@ void VCamResetRuntimeStatus(void) {
 }
 
 NSString *VCamMediaDirectory(void) {
-    // RootHide can give SpringBoard and mediaserverd different /tmp views.
-    // Store imported media under the shared mobile Media tree instead.
-    return @"/var/mobile/Media/VCam/Media";
+    // Same shared tmp root LordVCam-style virtual cams use under RootHide.
+    return [VCamSharedDirectory() stringByAppendingPathComponent:@"Media"];
 }

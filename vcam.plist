@@ -6,10 +6,9 @@
   <dict>
     <key>Executables</key>
     <array>
-      <string>/usr/sbin/mediaserverd</string>
       <string>mediaserverd</string>
       <string>cameracaptured</string>
-      <string>/usr/libexec/cameracaptured</string>
+      <string>applecamerad</string>
     </array>
   </dict>
 </dict>

@@ -1108,7 +1108,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSDictionary *combined = VCamCopyRuntimeStatus();
     NSDictionary *daemonStatuses = [combined[@"daemonStatuses"] isKindOfClass:[NSDictionary class]] ? combined[@"daemonStatuses"] : @{};
     NSDictionary *mediaDaemon = [daemonStatuses[@"mediaserverd"] isKindOfClass:[NSDictionary class]] ? daemonStatuses[@"mediaserverd"] : @{};
-    BOOL mediaLoaded = [mediaDaemon[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion] && [mediaDaemon[@"daemonLoaded"] boolValue];
+    BOOL mediaLoaded = [mediaDaemon[@"daemonLoaded"] boolValue];
+    BOOL versionMatch = [mediaDaemon[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion];
     NSDictionary *runtime = mediaDaemon.count ? mediaDaemon : combined;
 
     NSString *processName = [runtime[@"daemonProcess"] isKindOfClass:[NSString class]] ? runtime[@"daemonProcess"] : @"mediaserverd";
@@ -1121,8 +1122,12 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSString *renderError = [runtime[@"renderError"] isKindOfClass:[NSString class]] ? runtime[@"renderError"] : @"";
     NSInteger heartbeatAge = [runtime[@"heartbeatAgeSeconds"] respondsToSelector:@selector(integerValue)] ? [runtime[@"heartbeatAgeSeconds"] integerValue] : -1;
 
-    NSString *daemonLine = mediaLoaded ? [NSString stringWithFormat:@"Camera daemon injection: YES (%@)", processName] : @"Camera daemon injection: NO HEARTBEAT from mediaserverd";
+    NSString *sharedDirectory = [runtime[@"sharedDirectory"] isKindOfClass:NSString.class] ? runtime[@"sharedDirectory"] : (combined[@"sharedDirectory"] ?: @"unknown");
+    NSString *daemonLine = mediaLoaded
+        ? [NSString stringWithFormat:@"Camera daemon injection: YES (%@%@)", processName, versionMatch ? @"" : @", version mismatch — reinstall 0.3.4 + reboot"]
+        : @"Camera daemon injection: NO HEARTBEAT from mediaserverd";
     NSString *heartbeatLine = heartbeatAge >= 0 ? [NSString stringWithFormat:@"mediaserverd heartbeat: %@ (%lds ago)", mediaLoaded ? @"ALIVE" : @"STALE", (long)heartbeatAge] : @"mediaserverd heartbeat: NOT RECEIVED";
+    NSString *ipcLine = [NSString stringWithFormat:@"Shared IPC: %@", sharedDirectory];
     NSString *frameLine = framesSeen ? [NSString stringWithFormat:@"Camera frames: RECEIVED (%@)", runtime[@"cameraFrameSize"] ?: @"size unknown"] : @"Camera frames: WAITING (open Camera and start preview)";
     NSString *mediaLine = [NSString stringWithFormat:@"Media: %@%@", mediaState.uppercaseString, mediaDetail.length ? [@" — " stringByAppendingString:mediaDetail] : @""];
     NSString *enabledLine = [runtime[@"replacementEnabled"] respondsToSelector:@selector(boolValue)]
@@ -1144,6 +1149,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         daemonLine,
         [NSString stringWithFormat:@"Camera daemon version: %@", daemonVersion],
         heartbeatLine,
+        ipcLine,
         [NSString stringWithFormat:@"BWNodeOutput hook: %@", hookState.uppercaseString],
         [NSString stringWithFormat:@"Still-image hooks: %@",
          [runtime[@"stillHookState"] isKindOfClass:NSString.class] ? [runtime[@"stillHookState"] uppercaseString] : @"WAITING"],
@@ -1214,12 +1220,15 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSString *hookState = [runtime[@"hookState"] isKindOfClass:NSString.class] ? runtime[@"hookState"] : @"unknown";
     BOOL framesSeen = [runtime[@"cameraFramesSeen"] boolValue];
     BOOL rendered = [runtime[@"replacementRendered"] boolValue];
+    NSString *sharedDir = [runtime[@"sharedDirectory"] isKindOfClass:NSString.class] ? runtime[@"sharedDirectory"] : @"";
     if (!mediaLoaded) {
         _injectionWarningLabel.hidden = NO;
-        _injectionWarningLabel.text = @"Camera daemon not connected. In RootHide enable injection for mediaserverd, then Userspace Reboot. Menu alone cannot replace the feed.";
+        _injectionWarningLabel.text = @"Camera daemon not connected. RootHide → enable mediaserverd (not blacklisted) → Userspace Reboot. LordVCam working means injection is possible.";
     } else if (![hookState isEqualToString:@"installed"]) {
         _injectionWarningLabel.hidden = NO;
-        _injectionWarningLabel.text = @"Camera hook not installed yet. Open Camera, wait a few seconds, then Force Sync.";
+        _injectionWarningLabel.text = [NSString stringWithFormat:@"Daemon alive, hook=%@. Open Camera (Photo), wait 5s, Force Sync. Re-import media after updating to 0.3.4.%@",
+                                       hookState ?: @"unknown",
+                                       sharedDir.length ? [@"\nIPC: " stringByAppendingString:sharedDir] : @""];
     } else if (enabled && [path isKindOfClass:NSString.class] && path.length > 0 && framesSeen && !rendered) {
         _injectionWarningLabel.hidden = NO;
         _injectionWarningLabel.text = @"Frames seen but not rendered. Tap Force Sync, or re-choose the media file.";

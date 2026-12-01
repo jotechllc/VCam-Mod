@@ -27,6 +27,11 @@ FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);
 FOUNDATION_EXPORT void VCamSetSetting(NSString *key, id _Nullable value);
+/// Darwin-only publish for high-frequency controls (joystick/zoom). No disk I/O.
+FOUNDATION_EXPORT void VCamSetSettingLive(NSString *key, id _Nullable value);
+/// Pack OffsetX/OffsetY into one notify state — safe for every touch event.
+FOUNDATION_EXPORT void VCamPublishLiveOffsets(CGFloat offsetX, CGFloat offsetY);
+FOUNDATION_EXPORT BOOL VCamReadLiveOffsets(CGFloat *offsetXOut, CGFloat *offsetYOut);
 FOUNDATION_EXPORT void VCamRepublishAllSettings(void);
 FOUNDATION_EXPORT NSString *VCamMediaDirectory(void);
 FOUNDATION_EXPORT NSString * _Nullable VCamEnsureMediaDirectory(NSError * _Nullable * _Nullable error);

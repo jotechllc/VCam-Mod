@@ -2,6 +2,7 @@
 #import "vcam_shared.h"
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <UIKit/UIKit.h>
 #import <sys/stat.h>
@@ -264,6 +265,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UISlider *_zoomSlider;
     UILabel *_zoomValueLabel;
     VCamJoystickView *_joystick;
+    CGFloat _liveOffsetX;
+    CGFloat _liveOffsetY;
+    BOOL _hasLiveOffsets;
+    CFTimeInterval _lastJoystickPublishAt;
     UIButton *_logsButton;
     UIButton *_settingsButton;
     UIButton *_effectsButton;
@@ -785,6 +790,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _joystick.onMove = ^(CGFloat nx, CGFloat ny) {
         [weakSelf applyJoystickX:nx y:ny];
     };
+    _joystick.onEnd = ^{
+        [weakSelf flushJoystickOffsets];
+    };
     [motionRow addArrangedSubview:_joystick];
 
     UIStackView *sideStack = [[UIStackView alloc] init];
@@ -884,16 +892,44 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self.view bringSubviewToFront:_floatingControl];
 }
 
+- (void)ensureLiveOffsetsLoaded {
+    if (_hasLiveOffsets) return;
+    CGFloat liveX = 0.0;
+    CGFloat liveY = 0.0;
+    if (VCamReadLiveOffsets(&liveX, &liveY)) {
+        _liveOffsetX = liveX;
+        _liveOffsetY = liveY;
+    } else {
+        id xValue = VCamCopySetting(VCamOffsetXKey);
+        id yValue = VCamCopySetting(VCamOffsetYKey);
+        _liveOffsetX = [xValue respondsToSelector:@selector(doubleValue)] ? [xValue doubleValue] : 0.0;
+        _liveOffsetY = [yValue respondsToSelector:@selector(doubleValue)] ? [yValue doubleValue] : 0.0;
+    }
+    _hasLiveOffsets = YES;
+}
+
 - (void)applyJoystickX:(CGFloat)nx y:(CGFloat)ny {
     // Joystick is screen-space: +X right, +Y down. Map onto buffer axes the
     // same way the D-pad does (portrait camera buffers are rotated).
+    // CRITICAL: never write the settings plist or notify_post on every touch —
+    // that was crashing SpringBoard / mediaserverd.
+    [self ensureLiveOffsetsLoaded];
     CGFloat step = MAX(0.01, VCamCurrentMoveStep() * 1.8);
-    CGFloat x = [VCamCopySetting(VCamOffsetXKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetXKey) doubleValue] : 0.0;
-    CGFloat y = [VCamCopySetting(VCamOffsetYKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetYKey) doubleValue] : 0.0;
-    x = MAX(-1.0, MIN(1.0, x + (-ny) * step));
-    y = MAX(-1.0, MIN(1.0, y + nx * step));
-    VCamSetSetting(VCamOffsetXKey, @(x));
-    VCamSetSetting(VCamOffsetYKey, @(y));
+    _liveOffsetX = MAX(-1.0, MIN(1.0, _liveOffsetX + (-ny) * step));
+    _liveOffsetY = MAX(-1.0, MIN(1.0, _liveOffsetY + nx * step));
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if ((now - _lastJoystickPublishAt) < (1.0 / 30.0)) return;
+    _lastJoystickPublishAt = now;
+    VCamPublishLiveOffsets(_liveOffsetX, _liveOffsetY);
+}
+
+- (void)flushJoystickOffsets {
+    [self ensureLiveOffsetsLoaded];
+    VCamPublishLiveOffsets(_liveOffsetX, _liveOffsetY);
+    // Persist once on finger-up only.
+    VCamSetSetting(VCamOffsetXKey, @(_liveOffsetX));
+    VCamSetSetting(VCamOffsetYKey, @(_liveOffsetY));
 }
 
 - (void)selectFrontCamera {
@@ -1338,6 +1374,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)resetMediaToNormal {
+    _liveOffsetX = 0.0;
+    _liveOffsetY = 0.0;
+    _hasLiveOffsets = YES;
+    VCamPublishLiveOffsets(0.0, 0.0);
     VCamSetSetting(VCamOffsetXKey, @0.0);
     VCamSetSetting(VCamOffsetYKey, @0.0);
     VCamSetSetting(VCamZoomKey, @1.0);
@@ -1839,12 +1879,16 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)adjustOffsetX:(CGFloat)delta {
-    CGFloat value = [VCamCopySetting(VCamOffsetXKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetXKey) doubleValue] : 0.0;
-    VCamSetSetting(VCamOffsetXKey, @(MAX(-1.0, MIN(1.0, value + delta))));
+    [self ensureLiveOffsetsLoaded];
+    _liveOffsetX = MAX(-1.0, MIN(1.0, _liveOffsetX + delta));
+    VCamPublishLiveOffsets(_liveOffsetX, _liveOffsetY);
+    VCamSetSetting(VCamOffsetXKey, @(_liveOffsetX));
 }
 - (void)adjustOffsetY:(CGFloat)delta {
-    CGFloat value = [VCamCopySetting(VCamOffsetYKey) respondsToSelector:@selector(doubleValue)] ? [VCamCopySetting(VCamOffsetYKey) doubleValue] : 0.0;
-    VCamSetSetting(VCamOffsetYKey, @(MAX(-1.0, MIN(1.0, value + delta))));
+    [self ensureLiveOffsetsLoaded];
+    _liveOffsetY = MAX(-1.0, MIN(1.0, _liveOffsetY + delta));
+    VCamPublishLiveOffsets(_liveOffsetX, _liveOffsetY);
+    VCamSetSetting(VCamOffsetYKey, @(_liveOffsetY));
 }
 // The camera pixel buffer is oriented 90 degrees relative to the portrait
 // preview on this device. Map screen-space D-pad directions onto buffer axes
@@ -1854,6 +1898,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 - (void)moveUp { [self adjustOffsetX:VCamCurrentMoveStep()]; }
 - (void)moveDown { [self adjustOffsetX:-VCamCurrentMoveStep()]; }
 - (void)resetPosition {
+    _liveOffsetX = 0.0;
+    _liveOffsetY = 0.0;
+    _hasLiveOffsets = YES;
+    VCamPublishLiveOffsets(0.0, 0.0);
     VCamSetSetting(VCamOffsetXKey, @0.0);
     VCamSetSetting(VCamOffsetYKey, @0.0);
     if (_joystick) [_joystick resetKnob];

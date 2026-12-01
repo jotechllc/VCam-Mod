@@ -29,7 +29,9 @@ NSString * const VCamChromaColorKey = @"ChromaColor";
 NSString * const VCamChromaSimilarityKey = @"ChromaSimilarity";
 NSString * const VCamChromaSmoothnessKey = @"ChromaSmoothness";
 NSString * const VCamControlOpacityKey = @"ControlOpacity";
-NSString * const VCamRuntimeVersion = @"0.3.6";
+NSString * const VCamRuntimeVersion = @"0.3.7";
+
+static NSString * const VCamLiveOffsetsStateName = @"com.tinysweet.vcamios.live.offsets";
 
 // LordVCam / working RootHide virtual cams share state through jailbreak tmp,
 // not /var/mobile/Media. mediaserverd and SpringBoard often see different views
@@ -348,8 +350,62 @@ static BOOL VCamEnsurePreferencesDirectory(void) {
     return ok;
 }
 
+void VCamPublishLiveOffsets(CGFloat offsetX, CGFloat offsetY) {
+    int token = VCamNotifyTokenForName(VCamLiveOffsetsStateName);
+    if (token == NOTIFY_TOKEN_INVALID) return;
+    union { float f; uint32_t u; } fx, fy;
+    fx.f = (float)MAX(-1.0, MIN(1.0, offsetX));
+    fy.f = (float)MAX(-1.0, MIN(1.0, offsetY));
+    // Bit pattern 0/0 is ambiguous with "unset"; use a tiny epsilon sentinel via
+    // tagged high bit in a version nibble — instead publish with +0.0f and a
+    // generation bit in unused NaN space. Simpler: OR a validity marker into a
+    // separate notify. Use length-style marker on the same token by ensuring
+    // at least one float is encoded and a sticky "alive" flag in low bit of a
+    // companion is unnecessary if we always publish after first move.
+    uint64_t packed = ((uint64_t)fx.u) | (((uint64_t)fy.u) << 32);
+    // Mark valid with bit0 of a magic in unused space: set top bit of packed
+    // isn't safe for float bits. Use notify state with version in a second token.
+    static int sValidToken = NOTIFY_TOKEN_INVALID;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sValidToken = VCamNotifyTokenForName([VCamLiveOffsetsStateName stringByAppendingString:@".valid"]);
+    });
+    notify_set_state(token, packed);
+    if (sValidToken != NOTIFY_TOKEN_INVALID) {
+        notify_set_state(sValidToken, 1);
+    }
+    // Intentionally no notify_post — mediaserverd polls; posting every touch crashes.
+}
+
+BOOL VCamReadLiveOffsets(CGFloat *offsetXOut, CGFloat *offsetYOut) {
+    int validToken = VCamNotifyTokenForName([VCamLiveOffsetsStateName stringByAppendingString:@".valid"]);
+    if (validToken == NOTIFY_TOKEN_INVALID) return NO;
+    uint64_t valid = 0;
+    if (notify_get_state(validToken, &valid) != NOTIFY_STATUS_OK || valid == 0) return NO;
+
+    int token = VCamNotifyTokenForName(VCamLiveOffsetsStateName);
+    if (token == NOTIFY_TOKEN_INVALID) return NO;
+    uint64_t packed = 0;
+    if (notify_get_state(token, &packed) != NOTIFY_STATUS_OK) return NO;
+    union { float f; uint32_t u; } fx, fy;
+    fx.u = (uint32_t)(packed & 0xffffffffu);
+    fy.u = (uint32_t)((packed >> 32) & 0xffffffffu);
+    if (offsetXOut) *offsetXOut = MAX(-1.0, MIN(1.0, (CGFloat)fx.f));
+    if (offsetYOut) *offsetYOut = MAX(-1.0, MIN(1.0, (CGFloat)fy.f));
+    return YES;
+}
+
 id VCamCopySetting(NSString *key) {
     if (key.length == 0) return nil;
+
+    // Fast path for framing offsets used by the joystick every frame.
+    if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey]) {
+        CGFloat liveX = 0.0;
+        CGFloat liveY = 0.0;
+        if (VCamReadLiveOffsets(&liveX, &liveY)) {
+            return @([key isEqualToString:VCamOffsetXKey] ? liveX : liveY);
+        }
+    }
 
     // Darwin first: RootHide can give SpringBoard and mediaserverd different
     // filesystem views, but notify state is process-shared.
@@ -379,11 +435,39 @@ id VCamCopySetting(NSString *key) {
     return diskValue;
 }
 
+void VCamSetSettingLive(NSString *key, id value) {
+    if (key.length == 0) return;
+    if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey]) {
+        CGFloat x = 0.0;
+        CGFloat y = 0.0;
+        (void)VCamReadLiveOffsets(&x, &y);
+        if ([key isEqualToString:VCamOffsetXKey]) {
+            x = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+        } else {
+            y = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+        }
+        VCamPublishLiveOffsets(x, y);
+        return;
+    }
+    // Darwin string publish only — never touch the plist on the hot path.
+    VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+}
+
 void VCamSetSetting(NSString *key, id value) {
     if (key.length == 0) return;
-    // Publish Darwin immediately so mediaserverd can see joystick / enable changes
-    // even when the RootHide disk views diverge.
-    VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+    if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey]) {
+        CGFloat x = 0.0;
+        CGFloat y = 0.0;
+        (void)VCamReadLiveOffsets(&x, &y);
+        if ([key isEqualToString:VCamOffsetXKey]) {
+            x = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+        } else {
+            y = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+        }
+        VCamPublishLiveOffsets(x, y);
+    } else {
+        VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
+    }
 
     NSString *path = VCamPreferencesFilePath();
     @synchronized (VCamPreferenceDomain) {
